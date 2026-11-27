@@ -51,33 +51,34 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4 sm:p-6 relative overflow-hidden select-none">
-      {/* Background SHG Group Meeting Photography & Atmospheric Overlay */}
+      {/* Background SHG Group Meeting Photography & Light Atmospheric Overlay */}
       <div className="absolute inset-0 pointer-events-none">
         <img
           src={shgMeetingBg}
           alt=""
           aria-hidden="true"
-          className="w-full h-full object-cover object-center scale-105 opacity-45"
+          className="w-full h-full object-cover object-center scale-[1.02] opacity-80"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-slate-950/75 via-slate-950/60 to-slate-950/85" />
-        <div className="absolute inset-0 bg-radial from-transparent via-slate-950/35 to-slate-950/80" />
+        <div className="absolute inset-0 bg-gradient-to-b from-slate-950/45 via-slate-950/25 to-slate-950/55" />
       </div>
 
       {/* Main Login Card */}
       <div className="w-full max-w-md relative z-10">
         {/* Brand & Badge Header */}
-        <div className="text-center mb-6">
-          <BrandLogo
-            size="lg"
-            className="mx-auto mb-3 shadow-xl shadow-emerald-950/40 border-white/80"
-          />
-          <div className="flex items-center justify-center gap-2 mb-1">
-            <span className="text-2xl font-black text-white tracking-tight drop-shadow-sm">SHG+</span>
-            <span className="text-xs font-bold uppercase tracking-wider bg-emerald-500/25 text-emerald-300 px-2 py-0.5 rounded-md border border-emerald-400/40 backdrop-blur-xs">
-              Admin MIS
-            </span>
+        <div className="flex flex-col items-center text-center mb-6">
+          <div className="mb-2.5 flex justify-center">
+            <BrandLogo
+              size="lg"
+              className="shadow-xl shadow-emerald-950/40 border-white/90"
+            />
           </div>
-          <p className="text-xs text-slate-200 max-w-xs mx-auto drop-shadow-xs">
+          <span className="text-2xl font-black text-white tracking-tight leading-tight drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)]">
+            SHG+
+          </span>
+          <span className="mt-1.5 inline-block text-xs font-bold uppercase tracking-wider bg-emerald-950/85 text-emerald-200 px-3 py-1 rounded-md border border-emerald-400/50 backdrop-blur-xs shadow-md">
+            Admin MIS
+          </span>
+          <p className="mt-2 text-xs font-medium text-white max-w-xs mx-auto drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
             Centralized Management Information System & Financial Ledger Engine
           </p>
         </div>
