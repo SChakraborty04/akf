@@ -108,6 +108,7 @@ export function getShapeMeta(shape) {
     case 'pentagon':
       return {
         name: 'Pentagon',
+        labelKey: 'shapePentagon',
         color: '#0d9488',
         textColor: 'text-teal-600',
         bgColor: 'bg-teal-50',
@@ -116,6 +117,7 @@ export function getShapeMeta(shape) {
     case 'circle':
       return {
         name: 'Circle',
+        labelKey: 'shapeCircle',
         color: '#2563eb',
         textColor: 'text-blue-600',
         bgColor: 'bg-blue-50',
@@ -124,6 +126,7 @@ export function getShapeMeta(shape) {
     case 'triangle':
       return {
         name: 'Triangle',
+        labelKey: 'shapeTriangle',
         color: '#d97706',
         textColor: 'text-amber-600',
         bgColor: 'bg-amber-50',
@@ -132,6 +135,7 @@ export function getShapeMeta(shape) {
     case 'star':
       return {
         name: 'Star',
+        labelKey: 'shapeStar',
         color: '#7c3aed',
         textColor: 'text-purple-600',
         bgColor: 'bg-purple-50',
@@ -140,6 +144,7 @@ export function getShapeMeta(shape) {
     case 'sun':
       return {
         name: 'Sun',
+        labelKey: 'shapeSun',
         color: '#ea580c',
         textColor: 'text-orange-600',
         bgColor: 'bg-orange-50',
@@ -148,10 +153,20 @@ export function getShapeMeta(shape) {
     default:
       return {
         name: 'Shape',
+        labelKey: 'shapeDefault',
         color: '#64748b',
         textColor: 'text-slate-600',
         bgColor: 'bg-slate-50',
         borderColor: 'border-slate-200'
       };
   }
+}
+
+export function getLocalizedShapeName(shapeOrName, t) {
+  if (!t) return shapeOrName || 'Shape';
+  const meta = getShapeMeta(shapeOrName);
+  if (meta.labelKey && meta.labelKey !== 'shapeDefault') {
+    return t(meta.labelKey);
+  }
+  return shapeOrName || t('shapeDefault');
 }

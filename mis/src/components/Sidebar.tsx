@@ -10,10 +10,10 @@ import {
   PanelLeftOpen,
   Settings as SettingsIcon,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 
 import type { MISUser } from '../types';
+import { BrandLogo } from './BrandLogo';
 
 export type NavPage = 'home' | 'shg-list' | 'finance' | 'master' | 'settings';
 
@@ -74,17 +74,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside
       className={`${
         isCollapsed ? 'w-20' : 'w-72'
-      } bg-slate-900 border-r border-slate-800 text-slate-300 flex flex-col shrink-0 min-h-screen select-none transition-all duration-300 ease-in-out relative`}
+      } bg-slate-900 border-r border-slate-800 text-slate-300 flex flex-col shrink-0 h-screen sticky top-0 overflow-hidden select-none transition-all duration-300 ease-in-out relative`}
     >
       {/* Brand Header */}
       {isCollapsed ? (
-        <div className="p-3 border-b border-slate-800 flex flex-col items-center justify-center gap-2">
+        <div className="p-3 border-b border-slate-800 flex flex-col items-center justify-center gap-2 shrink-0">
           <div
             title="SHG+ MIS (Click to expand)"
             onClick={onToggleCollapse}
-            className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center text-white shadow-lg shadow-emerald-500/20 shrink-0 cursor-pointer hover:scale-105 transition-transform"
+            className="cursor-pointer hover:scale-105 transition-transform"
           >
-            <Sparkles className="w-5 h-5" />
+            <BrandLogo size="md" className="shadow-lg shadow-emerald-500/20" />
           </div>
           {onToggleCollapse && (
             <button
@@ -98,11 +98,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
       ) : (
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+        <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center text-white shadow-lg shadow-emerald-500/20 shrink-0">
-              <Sparkles className="w-5 h-5" />
-            </div>
+            <BrandLogo size="md" className="shadow-lg shadow-emerald-500/20" />
             <div className="min-w-0 overflow-hidden">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-white text-base tracking-tight truncate">SHG+</span>
@@ -127,7 +125,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       {/* Navigation */}
-      <nav className={`flex-1 ${isCollapsed ? 'p-2' : 'p-3'} space-y-1.5 overflow-y-auto`}>
+      <nav className={`flex-1 min-h-0 ${isCollapsed ? 'p-2' : 'p-3'} space-y-1.5 overflow-y-auto`}>
         {!isCollapsed && (
           <div className="px-3 py-2 text-[11px] font-semibold tracking-wider text-slate-500 uppercase truncate">
             Core Operations
@@ -209,7 +207,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Admin Context Footer */}
       {isCollapsed ? (
-        <div className="p-3 border-t border-slate-800 bg-slate-950/40 flex flex-col items-center gap-2">
+        <div className="p-3 border-t border-slate-800 bg-slate-950/40 flex flex-col items-center gap-2 shrink-0">
           <div
             title={`${currentUser?.fullName || currentUser?.username || 'Admin'} (${currentUser?.role || 'MIS'})`}
             className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 relative"
@@ -229,7 +227,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
       ) : (
-        <div className="p-4 border-t border-slate-800 bg-slate-950/40 space-y-2">
+        <div className="p-4 border-t border-slate-800 bg-slate-950/40 space-y-2 shrink-0">
           <div className="bg-slate-800/80 rounded-xl p-3 border border-slate-700/60 flex items-center gap-3">
             <div className="w-9 h-9 rounded-lg bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
               <ShieldCheck className="w-5 h-5" />

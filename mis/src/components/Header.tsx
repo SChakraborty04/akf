@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { KeyRound, LogOut, PanelLeftClose, PanelLeftOpen, RefreshCw } from 'lucide-react';
 import type { MISUser } from '../types';
 import type { NavPage } from './Sidebar';
+import { BrandLogo } from './BrandLogo';
 import { ChangePasswordModal } from './ChangePasswordModal';
 
 interface HeaderProps {
@@ -88,6 +89,7 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </button>
         )}
+        <BrandLogo size="sm" className="hidden sm:inline-flex" />
         <div>
           <h1 className="text-xl font-bold text-slate-100 tracking-tight">{current.title}</h1>
           <p className="text-xs text-slate-400 mt-0.5">{current.subtitle}</p>

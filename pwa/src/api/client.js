@@ -1,7 +1,7 @@
 /**
  * API client for SHG+ PWA
- * Connects PWA to the backend API (/v1/*) with automatic token management,
- * offline fallback capability, and error translation.
+ * Connects PWA to the backend API (/v1/*) with single-flight token refresh,
+ * request timeout, automatic GET retries on transient errors, and auth-expiry hooks.
  */
 
 function getApiBase() {
@@ -10,13 +10,12 @@ function getApiBase() {
     const cleaned = envUrl.replace(/\/+$/, '');
     return cleaned.endsWith('/v1') ? cleaned : `${cleaned}/v1`;
   }
-  // In production builds, APK packages, or deployed environments, default to live Cloudflare Worker
   if (
     import.meta.env?.PROD ||
     (typeof window !== 'undefined' &&
       (window.location.protocol === 'capacitor:' ||
         window.location.protocol === 'file:' ||
-        window.location.hostname !== 'localhost'))
+        (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1')))
   ) {
     return 'https://api.empty-haze-e864.workers.dev/v1';
   }
@@ -24,16 +23,39 @@ function getApiBase() {
 }
 
 const API_BASE = getApiBase();
+const REQUEST_TIMEOUT_MS = 25_000;
 
 class ApiClient {
   constructor() {
     this.token = localStorage.getItem('pwa_access_token');
     this.refreshToken = localStorage.getItem('pwa_refresh_token');
+    this.refreshPromise = null;
+    this.onAuthExpiredCb = null;
     const userRaw = localStorage.getItem('pwa_user');
     try {
       this.user = userRaw ? JSON.parse(userRaw) : null;
     } catch {
       this.user = null;
+    }
+    this.selectedGroupId = this.user?.id
+      ? localStorage.getItem(`pwa_selected_group_${this.user.id}`) || this.user.groupId || null
+      : null;
+  }
+
+  setOnAuthExpired(cb) {
+    this.onAuthExpiredCb = cb;
+  }
+
+  getSelectedGroupId() {
+    return this.selectedGroupId;
+  }
+
+  setSelectedGroupId(groupId) {
+    this.selectedGroupId = groupId || null;
+    if (this.user?.id) {
+      const k = `pwa_selected_group_${this.user.id}`;
+      if (groupId) localStorage.setItem(k, groupId);
+      else localStorage.removeItem(k);
     }
   }
 
@@ -46,10 +68,28 @@ class ApiClient {
       if (session.refreshToken) localStorage.setItem('pwa_refresh_token', session.refreshToken);
       if (session.user) localStorage.setItem('pwa_user', JSON.stringify(session.user));
       localStorage.setItem('lakshi_auth', 'true');
+      if (this.user?.id) {
+        const stored = localStorage.getItem(`pwa_selected_group_${this.user.id}`);
+        if (this.user.role !== 'do') {
+          this.setSelectedGroupId(this.user.groupId || null);
+        } else if (stored && (this.user.assignedGroupIds || []).includes(stored)) {
+          this.selectedGroupId = stored;
+        } else if ((this.user.assignedGroups || []).length === 1) {
+          this.setSelectedGroupId(this.user.assignedGroups[0].id);
+        } else if (this.user.groupId && !(this.user.assignedGroups?.length > 1)) {
+          this.setSelectedGroupId(this.user.groupId);
+        } else {
+          this.selectedGroupId = null;
+        }
+      }
     } else {
+      if (this.user?.id) {
+        localStorage.removeItem(`pwa_selected_group_${this.user.id}`);
+      }
       this.token = null;
       this.refreshToken = null;
       this.user = null;
+      this.selectedGroupId = null;
       localStorage.removeItem('pwa_access_token');
       localStorage.removeItem('pwa_refresh_token');
       localStorage.removeItem('pwa_user');
@@ -65,64 +105,118 @@ class ApiClient {
     return this.token;
   }
 
-  async request(path, options = {}) {
-    const headers = new Headers(options.headers || {});
-    headers.set('Content-Type', 'application/json');
-    if (this.token) {
-      headers.set('Authorization', `Bearer ${this.token}`);
+  async fetchWithTimeout(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
     }
-
-    const url = `${API_BASE}${path}`;
-    const res = await fetch(url, {
-      ...options,
-      headers,
-    });
-
-    // Handle token expiration & refresh
-    if (res.status === 401 && this.refreshToken && path !== '/auth/login' && path !== '/auth/refresh') {
-      const refreshed = await this.tryRefreshToken();
-      if (refreshed) {
-        headers.set('Authorization', `Bearer ${this.token}`);
-        const retryRes = await fetch(url, { ...options, headers });
-        if (retryRes.ok) {
-          const json = await retryRes.json();
-          return json.data;
-        }
-      }
-    }
-
-    if (!res.ok) {
-      const errorData = await res.json().catch(() => ({}));
-      const message = errorData.error?.message || `Request failed with status ${res.status}`;
-      const code = errorData.error?.code || 'API_ERROR';
-      const err = new Error(message);
-      err.code = code;
-      err.status = res.status;
-      err.details = errorData.error?.details;
-      throw err;
-    }
-
-    const json = await res.json();
-    return json.data;
   }
 
   async tryRefreshToken() {
     if (!this.refreshToken) return false;
-    try {
-      const res = await fetch(`${API_BASE}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: this.refreshToken }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        this.setSession(json.data);
-        return true;
+    if (this.refreshPromise) return this.refreshPromise;
+
+    this.refreshPromise = (async () => {
+      try {
+        const res = await this.fetchWithTimeout(`${API_BASE}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: this.refreshToken }),
+        });
+        if (res.ok) {
+          const json = await res.json();
+          if (json.data?.accessToken) {
+            this.setSession(json.data);
+            return true;
+          }
+        }
+        return false;
+      } catch (e) {
+        console.warn('[PWA API] Token refresh failed:', e);
+        return false;
+      } finally {
+        this.refreshPromise = null;
       }
-    } catch (e) {
-      console.warn('[PWA API] Token refresh failed:', e);
+    })();
+
+    return this.refreshPromise;
+  }
+
+  async request(path, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const canRetryTransient = method === 'GET';
+    const maxAttempts = canRetryTransient ? 2 : 1;
+
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const headers = new Headers(options.headers || {});
+      headers.set('Content-Type', 'application/json');
+      if (this.token) {
+        headers.set('Authorization', `Bearer ${this.token}`);
+      }
+      if (this.selectedGroupId && !path.startsWith('/auth/')) {
+        headers.set('X-Group-Id', this.selectedGroupId);
+      }
+
+      const url = `${API_BASE}${path}`;
+      try {
+        let res = await this.fetchWithTimeout(url, { ...options, headers });
+
+        // Handle token expiration & single-flight refresh
+        if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
+          const refreshed = await this.tryRefreshToken();
+          if (refreshed && this.token) {
+            headers.set('Authorization', `Bearer ${this.token}`);
+            res = await this.fetchWithTimeout(url, { ...options, headers });
+          }
+
+          if (res.status === 401) {
+            const errorData = await res.json().catch(() => ({}));
+            const code = errorData.error?.code || 'UNAUTHORIZED';
+            // Clear dead session and notify AuthContext so user can re-authenticate cleanly
+            this.setSession(null);
+            this.onAuthExpiredCb?.();
+            const err = new Error(errorData.error?.message || 'Session expired. Please login again.');
+            err.code = code;
+            err.status = 401;
+            throw err;
+          }
+        }
+
+        if (!res.ok) {
+          if (canRetryTransient && res.status >= 502 && res.status <= 504 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          const errorData = await res.json().catch(() => ({}));
+          const message = errorData.error?.message || `Request failed with status ${res.status}`;
+          const code = errorData.error?.code || 'API_ERROR';
+          const err = new Error(message);
+          err.code = code;
+          err.status = res.status;
+          err.details = errorData.error?.details;
+          throw err;
+        }
+
+        const json = await res.json();
+        return json.data;
+      } catch (err) {
+        lastError = err;
+        const isTransient =
+          err instanceof DOMException ||
+          (err instanceof TypeError && err.message?.toLowerCase().includes('fetch'));
+        if (canRetryTransient && isTransient && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw err;
+      }
     }
-    return false;
+
+    throw lastError;
   }
 
   // -------------------------------------------------------------
@@ -184,66 +278,31 @@ class ApiClient {
   // Financial Operations
   // -------------------------------------------------------------
 
-  /**
-   * Records a meeting's member savings deposits.
-   * items: array of { memberId, stamps }
-   */
   async createDeposit({ date, note, items, clientId }) {
     return this.request('/deposits', {
       method: 'POST',
-      body: JSON.stringify({
-        date,
-        note,
-        items,
-        clientId,
-      }),
+      body: JSON.stringify({ date, note, items, clientId }),
     });
   }
 
-  /**
-   * Disburses a loan using shape stamps.
-   * stamps: array of { shape: 'sun' | 'star' | ... }
-   */
   async createLoan({ memberId, date, stamps, clientId }) {
     return this.request('/loans', {
       method: 'POST',
-      body: JSON.stringify({
-        memberId,
-        date,
-        stamps,
-        clientId,
-      }),
+      body: JSON.stringify({ memberId, date, stamps, clientId }),
     });
   }
 
-  /**
-   * Previews a loan repayment (interest first waterfall calculation).
-   */
   async previewRepayment({ loanId, memberId, date, stamps }) {
     return this.request('/repayments/preview', {
       method: 'POST',
-      body: JSON.stringify({
-        loanId,
-        memberId,
-        date,
-        stamps,
-      }),
+      body: JSON.stringify({ loanId, memberId, date, stamps }),
     });
   }
 
-  /**
-   * Records a loan repayment using 2% shape stamps.
-   */
   async createRepayment({ loanId, memberId, date, stamps, clientId }) {
     return this.request('/repayments', {
       method: 'POST',
-      body: JSON.stringify({
-        loanId,
-        memberId,
-        date,
-        stamps,
-        clientId,
-      }),
+      body: JSON.stringify({ loanId, memberId, date, stamps, clientId }),
     });
   }
 }

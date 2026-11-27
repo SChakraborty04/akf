@@ -5,6 +5,7 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Download,
@@ -64,6 +65,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
   const [toDate, setToDate] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [shgPage, setShgPage] = useState<number>(1);
+  const [shgPageSize, setShgPageSize] = useState<number>(10);
 
   // Initial SHG List Data State
   const [loadingShgs, setLoadingShgs] = useState<boolean>(true);
@@ -130,33 +133,20 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
 
   // Cascading Location Logic for Filters
   const availableDistricts = useMemo(() => {
-    if (!selectedState) return locationHierarchy.districts;
+    if (!selectedState) return [];
     const tree = locationHierarchy.hierarchy[selectedState];
     return tree ? Object.keys(tree).sort() : [];
   }, [selectedState, locationHierarchy]);
 
   const availableBlocks = useMemo(() => {
-    if (!selectedState && !selectedDistrict) return locationHierarchy.blocks;
-    if (selectedState && selectedDistrict) {
-      const tree = locationHierarchy.hierarchy[selectedState]?.[selectedDistrict];
-      return tree ? Object.keys(tree).sort() : [];
-    }
-    const blocksSet = new Set<string>();
-    for (const st in locationHierarchy.hierarchy) {
-      if (locationHierarchy.hierarchy[st][selectedDistrict]) {
-        for (const b in locationHierarchy.hierarchy[st][selectedDistrict]) {
-          blocksSet.add(b);
-        }
-      }
-    }
-    return [...blocksSet].sort();
+    if (!selectedState || !selectedDistrict) return [];
+    const tree = locationHierarchy.hierarchy[selectedState]?.[selectedDistrict];
+    return tree ? Object.keys(tree).sort() : [];
   }, [selectedState, selectedDistrict, locationHierarchy]);
 
   const availablePanchayats = useMemo(() => {
-    if (selectedState && selectedDistrict && selectedBlock) {
-      return locationHierarchy.hierarchy[selectedState]?.[selectedDistrict]?.[selectedBlock] || [];
-    }
-    return locationHierarchy.panchayats;
+    if (!selectedState || !selectedDistrict || !selectedBlock) return [];
+    return [...(locationHierarchy.hierarchy[selectedState]?.[selectedDistrict]?.[selectedBlock] || [])].sort();
   }, [selectedState, selectedDistrict, selectedBlock, locationHierarchy]);
 
   // Load Initial SHGs and Approvals Data
@@ -416,6 +406,18 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
       return true;
     });
   }, [allShgs, shgTransactions, statusFilter, searchQuery]);
+
+  // Reset Level 1 SHG list page whenever filters change
+  useEffect(() => {
+    setShgPage(1);
+  }, [selectedState, selectedDistrict, selectedBlock, selectedPanchayat, fromDate, toDate, statusFilter, searchQuery, shgPageSize]);
+
+  const shgTotalPages = Math.max(1, Math.ceil(displayedShgs.length / shgPageSize));
+  const safeShgPage = Math.min(shgPage, shgTotalPages);
+  const paginatedShgs = useMemo(() => {
+    const start = (safeShgPage - 1) * shgPageSize;
+    return displayedShgs.slice(start, start + shgPageSize);
+  }, [displayedShgs, safeShgPage, shgPageSize]);
 
   // Filtered Weeks in Level 2
   const displayedWeeks = useMemo(() => {
@@ -781,14 +783,15 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                 </label>
                 <select
                   value={selectedDistrict}
+                  disabled={!selectedState}
                   onChange={(e) => {
                     setSelectedDistrict(e.target.value);
                     setSelectedBlock('');
                     setSelectedPanchayat('');
                   }}
-                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <option value="">All Districts</option>
+                  <option value="">{selectedState ? 'All Districts' : 'Select State first'}</option>
                   {availableDistricts.map((d) => (
                     <option key={d} value={d}>
                       {d}
@@ -804,13 +807,14 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                 </label>
                 <select
                   value={selectedBlock}
+                  disabled={!selectedDistrict}
                   onChange={(e) => {
                     setSelectedBlock(e.target.value);
                     setSelectedPanchayat('');
                   }}
-                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <option value="">All Blocks</option>
+                  <option value="">{selectedDistrict ? 'All Blocks' : 'Select District first'}</option>
                   {availableBlocks.map((b) => (
                     <option key={b} value={b}>
                       {b}
@@ -826,10 +830,11 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                 </label>
                 <select
                   value={selectedPanchayat}
+                  disabled={!selectedBlock}
                   onChange={(e) => setSelectedPanchayat(e.target.value)}
-                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-800 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <option value="">All Panchayats</option>
+                  <option value="">{selectedBlock ? 'All Panchayats' : 'Select Block first'}</option>
                   {availablePanchayats.map((p) => (
                     <option key={p} value={p}>
                       {p}
@@ -872,114 +877,192 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                  {displayedShgs.map((shg) => {
-                    const tx = shgTransactions.find((t) => t.groupId === shg.id);
-                    const pendingCount = tx?.pendingCount ?? 0;
-                    const pendingAmt = tx?.pendingAmount ?? 0;
-                    const hasPending = pendingCount > 0;
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[11px]">
+                        <tr>
+                          <th className="py-3.5 px-4 w-12 text-center">#</th>
+                          <th className="py-3.5 px-4">SHG Name</th>
+                          <th className="py-3.5 px-4">Location</th>
+                          <th className="py-3.5 px-4 text-center">Members</th>
+                          <th className="py-3.5 px-4">Stamp &amp; Meeting Day</th>
+                          <th className="py-3.5 px-4 text-right">Total Savings</th>
+                          <th className="py-3.5 px-4 text-center">Approval Status</th>
+                          <th className="py-3.5 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-medium">
+                        {paginatedShgs.map((shg, index) => {
+                          const tx = shgTransactions.find((t) => t.groupId === shg.id);
+                          const pendingCount = tx?.pendingCount ?? 0;
+                          const pendingAmt = tx?.pendingAmount ?? 0;
+                          const hasPending = pendingCount > 0;
+                          const rowNo = (safeShgPage - 1) * shgPageSize + index + 1;
 
-                    return (
-                      <div
-                        key={shg.id}
-                        onClick={() => handleSelectShg(shg)}
-                        className={`bg-white rounded-2xl p-5 border transition-all cursor-pointer hover:shadow-md hover:border-emerald-500 group flex flex-col justify-between ${
-                          hasPending ? 'border-amber-300 ring-1 ring-amber-200' : 'border-slate-200'
-                        }`}
-                      >
-                        <div>
-                          <div className="flex items-start justify-between gap-3 mb-3">
-                            <div className="flex items-center gap-3">
-                              <div
-                                className={`w-11 h-11 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 border ${
-                                  hasPending
-                                    ? 'bg-amber-100 text-amber-900 border-amber-200'
-                                    : 'bg-emerald-100 text-emerald-900 border-emerald-200'
-                                }`}
-                              >
-                                {shg.name.slice(0, 2).toUpperCase()}
-                              </div>
-                              <div>
-                                <h3 className="font-bold text-slate-900 text-sm group-hover:text-emerald-700 transition">
-                                  {shg.name}
-                                </h3>
-                                {shg.hindiName && (
-                                  <span className="text-xs text-slate-500 font-medium">{shg.hindiName}</span>
-                                )}
-                              </div>
-                            </div>
-
-                            {hasPending ? (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1 shrink-0 animate-pulse">
-                                <Clock className="w-3 h-3" />
-                                <span>{pendingCount} Pending</span>
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 flex items-center gap-1 shrink-0">
-                                <Check className="w-3 h-3" />
-                                <span>Verified</span>
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="text-xs text-slate-500 flex items-center gap-1.5 mb-3">
-                            <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span className="truncate">
-                              {shg.village ? `${shg.village}, ` : ''}
-                              {shg.panchayat}, {shg.block}, {shg.district}
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-50 border border-slate-100 text-xs mb-3">
-                            <div>
-                              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-                                Members
-                              </span>
-                              <span className="font-bold text-slate-800">
+                          return (
+                            <tr
+                              key={shg.id}
+                              onClick={() => handleSelectShg(shg)}
+                              className={`cursor-pointer transition-colors group ${
+                                hasPending
+                                  ? 'bg-amber-50/40 hover:bg-amber-50/80'
+                                  : 'hover:bg-emerald-50/40'
+                              }`}
+                            >
+                              <td className="py-3.5 px-4 text-center font-mono text-slate-400 font-bold">
+                                {rowNo}
+                              </td>
+                              <td className="py-3.5 px-4">
+                                <div className="flex items-center gap-3">
+                                  <div
+                                    className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 border ${
+                                      hasPending
+                                        ? 'bg-amber-100 text-amber-900 border-amber-200'
+                                        : 'bg-emerald-100 text-emerald-900 border-emerald-200'
+                                    }`}
+                                  >
+                                    {shg.name.slice(0, 2).toUpperCase()}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-slate-900 text-sm group-hover:text-emerald-700 transition truncate">
+                                      {shg.name}
+                                    </div>
+                                    {shg.hindiName && (
+                                      <div className="text-[11px] text-slate-500 font-medium truncate">
+                                        {shg.hindiName}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-4 text-slate-600 max-w-xs">
+                                <div className="flex items-center gap-1.5">
+                                  <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  <span className="truncate">
+                                    {[shg.village, shg.panchayat, shg.block, shg.district]
+                                      .filter(Boolean)
+                                      .join(', ')}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-4 text-center font-semibold text-slate-800 whitespace-nowrap">
                                 {shg.memberCount !== undefined && shg.memberCount !== null
                                   ? `${shg.memberCount} Registered`
                                   : '0 Registered'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-                                Stamp Value
-                              </span>
-                              <span className="font-bold text-slate-800">₹{shg.stampValue} / Stamp</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-                                Meeting Day
-                              </span>
-                              <span className="font-bold text-slate-800">{shg.meetingDay || 'Weekly'}</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-                                Total Savings
-                              </span>
-                              <span className="font-bold text-emerald-700">
+                              </td>
+                              <td className="py-3.5 px-4 whitespace-nowrap">
+                                <div className="font-bold text-slate-800">₹{shg.stampValue} / Stamp</div>
+                                <div className="text-[11px] text-slate-500">{shg.meetingDay || 'Weekly'}</div>
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
                                 {formatRupees(shg.totalDeposits ?? 0)}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
+                              </td>
+                              <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                                {hasPending ? (
+                                  <div className="inline-flex flex-col items-center gap-0.5">
+                                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-amber-100 text-amber-900 border border-amber-300 inline-flex items-center gap-1 animate-pulse">
+                                      <Clock className="w-3 h-3" />
+                                      <span>{pendingCount} Pending</span>
+                                    </span>
+                                    <span className="text-[10px] text-amber-700 font-semibold">
+                                      ₹{pendingAmt.toLocaleString('en-IN')} awaiting review
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 inline-flex items-center gap-1">
+                                    <Check className="w-3 h-3" />
+                                    <span>Verified</span>
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 font-bold group-hover:bg-emerald-600 group-hover:text-white transition-colors">
+                                  <span>Inspect</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
 
-                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                          {hasPending ? (
-                            <span className="text-amber-700 font-bold">
-                              ₹{pendingAmt.toLocaleString('en-IN')} awaiting review
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">All weeks verified</span>
-                          )}
-                          <span className="font-bold text-emerald-700 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
-                            <span>Inspect Payments</span>
-                            <ChevronRight className="w-3.5 h-3.5" />
-                          </span>
-                        </div>
+                  {/* Pagination Footer */}
+                  <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-3 text-slate-600">
+                      <span>
+                        Showing{' '}
+                        <span className="font-bold text-slate-900">
+                          {(safeShgPage - 1) * shgPageSize + 1}
+                        </span>
+                        –
+                        <span className="font-bold text-slate-900">
+                          {Math.min(safeShgPage * shgPageSize, displayedShgs.length)}
+                        </span>{' '}
+                        of <span className="font-bold text-slate-900">{displayedShgs.length}</span> SHGs
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-500">Rows:</span>
+                        <select
+                          value={shgPageSize}
+                          onChange={(e) => setShgPageSize(Number(e.target.value))}
+                          className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-800 font-semibold cursor-pointer focus:outline-none focus:border-emerald-600"
+                        >
+                          <option value={10}>10</option>
+                          <option value={20}>20</option>
+                          <option value={50}>50</option>
+                        </select>
                       </div>
-                    );
-                  })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeShgPage <= 1}
+                        onClick={() => setShgPage((p) => Math.max(1, p - 1))}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Prev</span>
+                      </button>
+
+                      {Array.from({ length: shgTotalPages }, (_, i) => i + 1)
+                        .filter((p) => {
+                          if (shgTotalPages <= 7) return true;
+                          return p === 1 || p === shgTotalPages || Math.abs(p - safeShgPage) <= 1;
+                        })
+                        .map((p, idx, arr) => (
+                          <React.Fragment key={p}>
+                            {idx > 0 && arr[idx - 1] !== p - 1 && (
+                              <span className="px-1 text-slate-400">…</span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setShgPage(p)}
+                              className={`min-w-[30px] px-2 py-1.5 rounded-lg font-bold transition cursor-pointer ${
+                                p === safeShgPage
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {p}
+                            </button>
+                          </React.Fragment>
+                        ))}
+
+                      <button
+                        type="button"
+                        disabled={safeShgPage >= shgTotalPages}
+                        onClick={() => setShgPage((p) => Math.min(shgTotalPages, p + 1))}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

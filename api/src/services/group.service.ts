@@ -1,7 +1,7 @@
-import { and, asc, count, desc, eq } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, lte, ne } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { cycles, groups, loanShapes, members } from '../db/schema';
-import { currentCycleWeek } from '../lib/dates';
+import { cycles, deposits, groups, loanShapes, members } from '../db/schema';
+import { currentCycleWeek, getWeekRangeYMD } from '../lib/dates';
 import { notFound } from '../lib/errors';
 import { repaymentStampValue } from '../lib/interest';
 
@@ -27,8 +27,13 @@ export async function getCurrentCycle(db: Db, groupId: string): Promise<CycleRow
   return latest ?? null;
 }
 
-export function serializeCycle(cycle: CycleRow | null, today: string) {
+export function serializeCycle(cycle: CycleRow | null, today: string, hasCycleEndDeposit = false) {
   if (!cycle) return null;
+  const endWeek = cycle.endDate ? getWeekRangeYMD(cycle.endDate) : null;
+  const isCycleEndWeek = Boolean(
+    endWeek && today >= endWeek.weekStartYMD && today <= endWeek.weekEndYMD,
+  );
+  const depositsPaused = Boolean(endWeek && hasCycleEndDeposit && today >= endWeek.weekStartYMD);
   return {
     id: cycle.id,
     cycleNo: cycle.cycleNo,
@@ -37,6 +42,19 @@ export function serializeCycle(cycle: CycleRow | null, today: string) {
     durationWeeks: cycle.durationWeeks,
     currentWeek: currentCycleWeek(cycle.startDate, cycle.durationWeeks, today),
     isCurrent: cycle.isCurrent,
+    isCycleEndWeek,
+    hasCycleEndDeposit,
+    depositsPaused,
+    cycleEndWeekStart: endWeek?.weekStartYMD ?? null,
+    cycleEndWeekEnd: endWeek?.weekEndYMD ?? null,
+    totalDeposit: cycle.totalDeposit,
+    totalStamps: cycle.totalStamps,
+    totalNumberOfLoans: cycle.totalNumberOfLoans,
+    totalLoan: cycle.totalLoan,
+    totalOutstanding: cycle.totalOutstanding,
+    totalRepaymentsPrincipal: cycle.totalRepaymentsPrincipal,
+    totalRepaymentsInterest: cycle.totalRepaymentsInterest,
+    currentBalance: cycle.currentBalance,
   };
 }
 
@@ -48,16 +66,42 @@ export function serializeCycle(cycle: CycleRow | null, today: string) {
 export async function getGroupProfile(db: Db, groupId: string, today: string) {
   const group = await getGroupRow(db, groupId);
   const cycle = await getCurrentCycle(db, groupId);
-  const [{ value: memberCount }] = await db
-    .select({ value: count() })
-    .from(members)
-    .where(and(eq(members.groupId, groupId), eq(members.isActive, true)));
+  const endWeek = cycle?.endDate ? getWeekRangeYMD(cycle.endDate) : null;
+  const shouldCheckEndWeekDeposit = Boolean(endWeek && today >= endWeek.weekStartYMD);
+
+  const [[{ value: memberCount }], endWeekDeps] = await Promise.all([
+    db
+      .select({ value: count() })
+      .from(members)
+      .where(and(eq(members.groupId, groupId), eq(members.isActive, true))),
+    shouldCheckEndWeekDeposit && endWeek
+      ? db
+          .select({ id: deposits.id })
+          .from(deposits)
+          .where(
+            and(
+              eq(deposits.groupId, groupId),
+              gte(deposits.date, endWeek.weekStartYMD),
+              lte(deposits.date, endWeek.weekEndYMD),
+              ne(deposits.approvalStatus, 'rejected'),
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+  const hasCycleEndDeposit = endWeekDeps.length > 0;
 
   return {
     id: group.id,
     name: group.name,
     hindiName: group.hindiName,
     address: group.address,
+    state: group.state,
+    district: group.district,
+    block: group.block,
+    panchayat: group.panchayat,
+    village: group.village,
+    tola: group.tola,
     memberCount,
     stampValue: group.stampValue,
     maxStampsPerMember: group.maxStampsPerMember,
@@ -68,7 +112,7 @@ export async function getGroupProfile(db: Db, groupId: string, today: string) {
     cycleStart: cycle?.startDate ?? null,
     cycleEnd: cycle?.endDate ?? null,
     cycleWeek: cycle?.durationWeeks ?? null,
-    cycle: serializeCycle(cycle, today),
+    cycle: serializeCycle(cycle, today, hasCycleEndDeposit),
   };
 }
 

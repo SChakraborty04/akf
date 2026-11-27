@@ -90,38 +90,49 @@ export default function MemberDetailModal({ member, onClose }) {
     onClose();
   };
 
-  // Calculate member-level financials
-  const memberTotalDeposits = deposits.reduce((sum, dep) => {
+  // Calculate member-level financials from `member_cycle` (`cycleStats`), with live tx fallback
+  const cs = member.cycleStats;
+  const fallbackDeposits = deposits.reduce((sum, dep) => {
     if (Array.isArray(dep.memberDeposits)) {
       const md = dep.memberDeposits.find((m) => m.memberId === member.id);
       return sum + Number(md?.amount || 0);
     }
     return sum;
   }, 0);
+  const memberTotalDeposits = cs ? Number(cs.totalDeposit ?? 0) : fallbackDeposits;
+  const memberTotalStamps = cs ? Number(cs.totalStamps ?? 0) : 0;
 
   const memberLoans = loans.filter((l) => l.memberId === member.id);
   const memberActiveLoans = memberLoans.filter((l) => l.status?.toLowerCase() === 'active');
-  const memberTotalLoanPrincipal = memberActiveLoans.reduce(
+  const fallbackLoanPrincipal = memberActiveLoans.reduce(
     (sum, l) => sum + Number(l.principalAmount || 0),
     0
   );
+  const memberTotalLoanPrincipal = cs ? Number(cs.totalOutstanding ?? 0) : fallbackLoanPrincipal;
+  const memberTotalLoanAmount = cs ? Number(cs.totalLoan ?? 0) : memberLoans.reduce((s, l) => s + Number(l.principalAmount || 0), 0);
+  const memberTotalLoanCount = cs ? Number(cs.totalNumberOfLoans ?? 0) : memberLoans.length;
 
   const memberRepayments = repayments.filter(
     (r) => r.memberId === member.id || memberLoans.some((l) => l.id === r.loanId)
   );
-  const memberTotalRepayments = memberRepayments.reduce(
+  const fallbackRepayments = memberRepayments.reduce(
     (sum, r) => sum + Number(r.amountPaid || 0),
     0
   );
+  const memberRepaidPrincipal = cs ? Number(cs.totalRepaymentsPrincipal ?? 0) : 0;
+  const memberRepaidInterest = cs ? Number(cs.totalRepaymentsInterest ?? 0) : 0;
+  const memberTotalRepayments = cs
+    ? memberRepaidPrincipal + memberRepaidInterest
+    : fallbackRepayments;
 
-  const totalWeeklyLoans = weeklyRows.reduce((sum, r) => sum + r.loanAmount, 0);
+  const totalWeeklyLoans = cs ? memberTotalLoanAmount : weeklyRows.reduce((sum, r) => sum + r.loanAmount, 0);
 
   const fields = [
     { label: t('hhNo'), value: member.hhNo, icon: MapPin },
     { label: t('memberName'), value: member.name, icon: User },
     { label: t('husbandName'), value: member.husbandName, icon: Heart },
     { label: t('idNo'), value: member.idNo, icon: Award },
-    { label: t('age'), value: member.age + ' years', icon: User },
+    { label: t('age'), value: `${member.age} ${t('yearsUnit')}`, icon: User },
     { label: t('caste'), value: member.caste, icon: Users },
     { label: t('mobileNo'), value: member.mobileNo, icon: Phone },
     { label: t('education'), value: member.education, icon: Award },
@@ -129,7 +140,7 @@ export default function MemberDetailModal({ member, onClose }) {
     { label: t('irrigatedLand'), value: member.irrigatedLand, icon: Trees },
     { label: t('goatCount'), value: member.goatCount, icon: Heart },
     { label: t('animalCount'), value: member.animalCount, icon: Heart },
-    { label: t('familySize'), value: member.familySize + ' members', icon: Users },
+    { label: t('familySize'), value: `${member.familySize} ${t('familyMembersUnit')}`, icon: Users },
     { label: t('incomeSource'), value: member.incomeSource, icon: Briefcase },
   ];
 
@@ -161,33 +172,48 @@ export default function MemberDetailModal({ member, onClose }) {
 
         {/* Member Details Scrollable Body */}
         <div className="p-3.5 sm:p-4 overflow-y-auto space-y-4 flex-1 min-h-0">
-          {/* Member Financial Activity Summary Card */}
+          {/* Member Financial Activity Summary Card (from member_cycle) */}
           <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 space-y-2">
             <span className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider block">
-              Member Financial Overview
+              {t('memberCycleOverviewTitle')}
             </span>
             <div className="grid grid-cols-3 gap-1.5 text-center">
               <div className="bg-white p-2 rounded-xl border border-slate-200/60 shadow-2xs">
                 <span className="text-[9px] text-slate-400 uppercase font-bold block">
                   {t('balanceLabel')}
                 </span>
-                <span className="text-xs font-black text-emerald-700">
+                <span className="text-xs font-black text-emerald-700 block">
                   {formatCurrency(memberTotalDeposits)}
                 </span>
+                {cs && (
+                  <span className="text-[9px] text-slate-400 font-semibold block">
+                    {memberTotalStamps} st.
+                  </span>
+                )}
               </div>
               <div className="bg-white p-2 rounded-xl border border-slate-200/60 shadow-2xs">
                 <span className="text-[9px] text-slate-400 uppercase font-bold block">
-                  Active Loans
+                  {t('outstandingLabel')}
                 </span>
-                <span className="text-xs font-black text-amber-700">
+                <span className="text-xs font-black text-amber-700 block">
                   {formatCurrency(memberTotalLoanPrincipal)}
                 </span>
+                {cs && (
+                  <span className="text-[9px] text-slate-400 font-semibold block">
+                    {t('loansCountUnit').replace('{count}', memberTotalLoanCount)} ({formatCurrency(memberTotalLoanAmount)})
+                  </span>
+                )}
               </div>
               <div className="bg-white p-2 rounded-xl border border-slate-200/60 shadow-2xs">
-                <span className="text-[9px] text-slate-400 uppercase font-bold block">Repaid</span>
-                <span className="text-xs font-black text-cyan-700">
+                <span className="text-[9px] text-slate-400 uppercase font-bold block">{t('repaidLabel')}</span>
+                <span className="text-xs font-black text-cyan-700 block">
                   {formatCurrency(memberTotalRepayments)}
                 </span>
+                {cs && (
+                  <span className="text-[9px] text-slate-400 font-semibold block">
+                    {t('principalLabel')[0]}:{formatCurrency(memberRepaidPrincipal)} {t('interestLabel')[0]}:{formatCurrency(memberRepaidInterest)}
+                  </span>
+                )}
               </div>
             </div>
           </div>

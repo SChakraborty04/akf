@@ -8,6 +8,7 @@ import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import type { WriteCtx } from './deposits.service';
 import { getCurrentCycle } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
+import { applyCycleDelta } from './cycle-totals.service';
 import { paidTotalsByLoan, totalsOf } from './loan-queries';
 import { listRepayments } from './repayments.service';
 
@@ -251,6 +252,16 @@ export async function createLoan(tx: Db, ctx: WriteCtx, input: CreateLoanInput) 
       memberId: member.id,
       loanId: loan.id,
       description: `Loan Disbursed - ${member.name} (${stamps.map((s) => s.name).join(', ')})`,
+    },
+  ]);
+
+  await applyCycleDelta(tx, ctx.groupId, loan.cycleId, [
+    {
+      memberId: member.id,
+      numberOfLoans: 1,
+      loan: principal,
+      outstanding: principal,
+      cycleBalance: -principal,
     },
   ]);
 

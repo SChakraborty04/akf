@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { groups, refreshTokens, users } from '../db/schema';
 import { getDummyHash, hashPassword, verifyPassword } from '../lib/password';
@@ -15,6 +15,16 @@ export const LOCKOUT_MINUTES = 15;
 
 type UserRow = typeof users.$inferSelect;
 
+export type AssignedGroupSummary = {
+  id: string;
+  name: string;
+  hindiName: string | null;
+  district: string;
+  block: string;
+  panchayat: string;
+  village: string;
+};
+
 export type PublicUser = {
   id: string;
   username: string;
@@ -24,6 +34,7 @@ export type PublicUser = {
   groupId: string | null;
   groupName: string | null;
   assignedGroupIds?: string[] | null;
+  assignedGroups?: AssignedGroupSummary[];
 };
 
 export type Session = {
@@ -57,7 +68,37 @@ async function loadUser(db: Db, where: ReturnType<typeof eq>) {
   return rows[0];
 }
 
-export const toPublicUser = (user: UserRow, groupName: string | null): PublicUser => ({
+async function loadAssignedGroups(db: Db, user: UserRow): Promise<AssignedGroupSummary[]> {
+  const ids = Array.from(
+    new Set([
+      ...(Array.isArray(user.assignedGroupIds) ? user.assignedGroupIds : []),
+      ...(user.groupId ? [user.groupId] : []),
+    ].filter((id): id is string => Boolean(id))),
+  );
+  if (ids.length === 0) return [];
+
+  const rows = await db
+    .select({
+      id: groups.id,
+      name: groups.name,
+      hindiName: groups.hindiName,
+      district: groups.district,
+      block: groups.block,
+      panchayat: groups.panchayat,
+      village: groups.village,
+    })
+    .from(groups)
+    .where(and(inArray(groups.id, ids), eq(groups.isActive, true)));
+
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return ids.map((id) => byId.get(id)).filter((g): g is AssignedGroupSummary => Boolean(g));
+}
+
+export const toPublicUser = (
+  user: UserRow,
+  groupName: string | null,
+  assignedGroups?: AssignedGroupSummary[],
+): PublicUser => ({
   id: user.id,
   username: user.username,
   fullName: user.fullName,
@@ -66,6 +107,7 @@ export const toPublicUser = (user: UserRow, groupName: string | null): PublicUse
   groupId: user.groupId,
   groupName,
   assignedGroupIds: user.assignedGroupIds ?? null,
+  ...(assignedGroups ? { assignedGroups } : {}),
 });
 
 async function issueSession(
@@ -87,12 +129,16 @@ async function issueSession(
     groupId: user.groupId,
     role: user.role,
   });
+  const assignedGroups =
+    user.role === 'do' || (user.assignedGroupIds && user.assignedGroupIds.length > 0) || user.groupId
+      ? await loadAssignedGroups(db, user)
+      : undefined;
   return {
     accessToken,
     refreshToken,
     tokenType: 'Bearer',
     expiresIn: ACCESS_TOKEN_TTL_SECONDS,
-    user: toPublicUser(user, groupName),
+    user: toPublicUser(user, groupName, assignedGroups),
   };
 }
 
@@ -193,7 +239,9 @@ export async function findActiveUser(db: Db, userId: string) {
   const found = await loadUser(db, eq(users.id, userId));
   if (!found || !found.user.isActive) return null;
   if (found.user.groupId && found.groupActive === false) return null;
-  return toPublicUser(found.user, found.groupName);
+  const assignedGroups =
+    found.user.role === 'do' ? await loadAssignedGroups(db, found.user) : undefined;
+  return toPublicUser(found.user, found.groupName, assignedGroups);
 }
 
 export async function getUserWithGroup(db: Db, userId: string) {

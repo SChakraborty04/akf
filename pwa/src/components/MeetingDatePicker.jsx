@@ -9,6 +9,7 @@ import {
   parseYMD,
   parseMeetingWeekday,
   getMeetingDayLabel,
+  getMondayOfWeekYMD,
   isDateAllowedForMeeting,
   getLatestAllowedMeetingDate,
 } from '../utils/dates';
@@ -52,12 +53,16 @@ export default function MeetingDatePicker({
   onChange,
   meetingDay,
   mode = 'deposit',
+  depositedWeeks = null,
+  depositsPaused = false,
+  compact = false,
 }) {
   const { language, t } = useLanguage();
   const toast = useToast();
   const theme = THEME_CLASSES[mode] || THEME_CLASSES.deposit;
 
   const todayYMD = getLocalTodayYMD();
+  const currentWeekStart = getMondayOfWeekYMD(todayYMD);
   const targetWeekday = parseMeetingWeekday(meetingDay);
   const localizedDayName = getMeetingDayLabel(meetingDay, language);
 
@@ -120,10 +125,18 @@ export default function MeetingDatePicker({
   };
 
   const handleSelectDay = (ymd) => {
-    const check = isDateAllowedForMeeting(ymd, meetingDay, todayYMD);
+    const check = isDateAllowedForMeeting(ymd, meetingDay, todayYMD, {
+      mode,
+      depositedWeeks,
+      depositsPaused,
+    });
     if (!check.allowed) {
       if (check.reason === 'future') {
         toast.error(t('errFutureDate'));
+      } else if (check.reason === 'depositsPaused') {
+        toast.error(t('errDepositsPausedCycleEnd'));
+      } else if (check.reason === 'weekAlreadyDeposited') {
+        toast.error(t('errWeekAlreadyDeposited'));
       } else if (check.reason === 'notMeetingDay') {
         toast.error(
           t('errMeetingDayOnly').replace('{day}', localizedDayName || meetingDay)
@@ -139,7 +152,23 @@ export default function MeetingDatePicker({
   };
 
   const handleSelectLatest = () => {
-    const latest = getLatestAllowedMeetingDate(meetingDay, todayYMD);
+    if (mode === 'deposit' && depositsPaused) {
+      toast.error(t('errDepositsPausedCycleEnd'));
+      return;
+    }
+    const latest = getLatestAllowedMeetingDate(meetingDay, todayYMD, {
+      mode,
+      depositedWeeks,
+    });
+    const check = isDateAllowedForMeeting(latest, meetingDay, todayYMD, {
+      mode,
+      depositedWeeks,
+      depositsPaused,
+    });
+    if (!check.allowed) {
+      toast.error(t('errWeekAlreadyDeposited'));
+      return;
+    }
     onChange(latest);
     setOpen(false);
     toast.success(`${t('dateSelected')}: ${formatDate(latest, language)}`);
@@ -161,17 +190,24 @@ export default function MeetingDatePicker({
     }
     for (let d = 1; d <= daysInMonth; d++) {
       const ymd = formatLocalYMD(viewYear, viewMonth, d);
-      const check = isDateAllowedForMeeting(ymd, meetingDay, todayYMD);
+      const check = isDateAllowedForMeeting(ymd, meetingDay, todayYMD, {
+        mode,
+        depositedWeeks,
+        depositsPaused,
+      });
+      const cellWeekStart = getMondayOfWeekYMD(ymd);
       cells.push({
         day: d,
         ymd,
         allowed: check.allowed,
+        reason: check.reason,
+        isCurrentWeek: cellWeekStart === currentWeekStart,
         isSelected: ymd === value,
         isToday: ymd === todayYMD,
       });
     }
     return cells;
-  }, [viewYear, viewMonth, meetingDay, todayYMD, value]);
+  }, [viewYear, viewMonth, meetingDay, todayYMD, value, mode, depositedWeeks, depositsPaused, currentWeekStart]);
 
   const monthTitle = new Date(viewYear, viewMonth, 1).toLocaleDateString(
     language === 'hi' ? 'hi-IN' : 'en-IN',
@@ -179,24 +215,27 @@ export default function MeetingDatePicker({
   );
 
   const weekdayHeaders = language === 'hi' ? WEEKDAY_HEADERS_HI : WEEKDAY_HEADERS_EN;
-  const constraintLabel = localizedDayName
-    ? t('meetingDayOnlyLabel').replace('{day}', localizedDayName)
-    : t('anyPastOrTodayLabel');
+  const constraintLabel =
+    mode === 'deposit'
+      ? t('flexibleWeeklyLabel')
+      : localizedDayName
+      ? t('weeklyLoanRepaymentLabel').replace('{day}', localizedDayName)
+      : t('anyPastOrTodayLabel');
 
   return (
     <div className="min-w-0">
       <LoadingButton
         type="button"
         onClick={openPicker}
-        className={`w-full text-xs bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-xl px-3 py-2 font-semibold text-slate-800 flex items-center justify-between gap-2 transition-colors focus:ring-2 focus:outline-none ${theme.ring}`}
+        className={`w-full text-xs bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-xl px-3 py-2 font-semibold text-slate-800 flex items-center justify-between gap-1.5 transition-colors focus:ring-2 focus:outline-none ${theme.ring}`}
       >
-        <div className="flex items-center space-x-2 min-w-0">
+        <div className="flex items-center space-x-1.5 min-w-0">
           <Calendar className="w-3.5 h-3.5 text-slate-500 shrink-0" />
           <span className="truncate font-bold text-slate-900">
             {value ? formatDate(value, language) : t('selectMeetingDate')}
           </span>
         </div>
-        {localizedDayName && (
+        {localizedDayName && !compact && (
           <span
             className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border shrink-0 ${theme.badge}`}
           >
@@ -205,9 +244,11 @@ export default function MeetingDatePicker({
         )}
       </LoadingButton>
 
-      <div className="text-[10px] text-slate-500 font-medium mt-1 px-0.5 truncate">
-        {constraintLabel}
-      </div>
+      {!compact && (
+        <div className="text-[10px] text-slate-500 font-medium mt-1 px-0.5 truncate">
+          {constraintLabel}
+        </div>
+      )}
 
       {/* Modal-within-modal Calendar Overlay (never clipped, never overlaps header/bottom nav) */}
       {open && (
@@ -245,7 +286,7 @@ export default function MeetingDatePicker({
                 minLoaderMs={100}
                 onClick={handlePrevMonth}
                 className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 transition-colors flex items-center justify-center"
-                aria-label="Previous month"
+                aria-label={t('prevMonthAria')}
               >
                 <ChevronLeft className="w-4 h-4" />
               </LoadingButton>
@@ -259,7 +300,7 @@ export default function MeetingDatePicker({
                 disabled={!canGoNextMonth}
                 onClick={handleNextMonth}
                 className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
-                aria-label="Next month"
+                aria-label={t('nextMonthAria')}
               >
                 <ChevronRight className="w-4 h-4" />
               </LoadingButton>
@@ -287,13 +328,24 @@ export default function MeetingDatePicker({
                   }
 
                   if (!cell.allowed) {
+                    const disabledTitle =
+                      cell.reason === 'weekAlreadyDeposited'
+                        ? t('weekDepositedHint')
+                        : cell.reason === 'depositsPaused'
+                        ? t('depositsPausedBadge')
+                        : undefined;
                     return (
                       <button
                         key={cell.ymd}
                         type="button"
                         disabled
                         aria-disabled="true"
-                        className="h-8 w-full rounded-lg text-[11px] font-medium text-slate-300 bg-slate-50/70 cursor-not-allowed flex items-center justify-center select-none"
+                        title={disabledTitle}
+                        className={`h-8 w-full rounded-lg text-[11px] font-medium cursor-not-allowed flex items-center justify-center select-none ${
+                          cell.reason === 'weekAlreadyDeposited'
+                            ? 'text-emerald-700/50 bg-emerald-50/50 line-through'
+                            : 'text-slate-300 bg-slate-50/70'
+                        }`}
                       >
                         {cell.day}
                       </button>
@@ -310,7 +362,11 @@ export default function MeetingDatePicker({
                       onClick={() => handleSelectDay(cell.ymd)}
                       className={`h-8 w-full rounded-lg text-[11px] transition-all flex items-center justify-center cursor-pointer ${
                         cell.isSelected ? theme.daySelected : theme.dayAvailable
-                      } ${cell.isToday && !cell.isSelected ? 'ring-1 ring-offset-1 ring-slate-400' : ''}`}
+                      } ${
+                        cell.isCurrentWeek && !cell.isSelected
+                          ? 'ring-1 ring-emerald-500/70 font-extrabold'
+                          : ''
+                      } ${cell.isToday && !cell.isSelected ? 'ring-offset-1 ring-slate-500' : ''}`}
                     >
                       {cell.day}
                     </LoadingButton>

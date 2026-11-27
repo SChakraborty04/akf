@@ -8,6 +8,7 @@ export interface LocationHierarchy {
   panchayats: string[];
   villages?: string[];
   hierarchy: Record<string, Record<string, Record<string, string[]>>>;
+  villageHierarchy?: Record<string, Record<string, Record<string, Record<string, string[]>>>>;
   villageMap?: Record<string, string[]>;
 }
 
@@ -35,6 +36,7 @@ export interface SHGGroup {
   block: string;
   panchayat: string;
   village?: string | null;
+  tola?: string | null;
   stampValue: number;
   maxStampsPerMember: number;
   maxLoanAmount: number;
@@ -54,13 +56,34 @@ export interface SHGGroup {
     startDate: string;
     endDate: string;
     durationWeeks: number;
+    currentWeek?: number | null;
     isCurrent: boolean;
+    totalDeposit?: number;
+    totalStamps?: number;
+    totalNumberOfLoans?: number;
+    totalLoan?: number;
+    totalOutstanding?: number;
+    totalRepaymentsPrincipal?: number;
+    totalRepaymentsInterest?: number;
+    currentBalance?: number;
   } | null;
   cycleNo?: number | null;
   cycleStart?: string | null;
   cycleEnd?: string | null;
   durationWeeks?: number | null;
   createdAt: string;
+}
+
+export interface MemberCycleStats {
+  cycleId: string;
+  totalDeposit: number;
+  totalStamps: number;
+  totalNumberOfLoans: number;
+  totalLoan: number;
+  totalOutstanding: number;
+  totalRepaymentsPrincipal: number;
+  totalRepaymentsInterest: number;
+  currentBalance: number;
 }
 
 export interface Member {
@@ -82,6 +105,7 @@ export interface Member {
   incomeSource?: string | null;
   isActive: boolean;
   joinedOn?: string | null;
+  cycleStats?: MemberCycleStats | null;
 }
 
 export interface LoanShape {
@@ -141,6 +165,24 @@ export interface LoanTransaction {
   createdAt: string;
 }
 
+export interface RepaymentTransaction {
+  id: string;
+  type: 'repayment';
+  loanId: string;
+  loanNo?: number | null;
+  loanRef?: string;
+  memberId: string;
+  memberName: string;
+  memberHhNo: string;
+  date: string;
+  amountPaid: number;
+  interestDeducted: number;
+  principalDeducted: number;
+  approvalStatus: ApprovalStatus;
+  approvedAt?: string | null;
+  createdAt: string;
+}
+
 export interface SHGTransactionsGroup {
   groupId: string;
   groupName: string;
@@ -150,11 +192,13 @@ export interface SHGTransactionsGroup {
   block: string;
   panchayat: string;
   village?: string | null;
+  tola?: string | null;
   pendingCount: number;
   approvedCount: number;
   pendingAmount: number;
   deposits: DepositTransaction[];
   loans: LoanTransaction[];
+  repayments?: RepaymentTransaction[];
 }
 
 export interface LedgerEntry {
@@ -297,10 +341,16 @@ export interface DashboardKPIs {
   totalActivePortfolio: number;
   activeLoansCount: number;
   totalSavingsCollected: number;
+  totalStamps?: number;
+  totalLoansDisbursed?: number;
+  totalRepaymentsPrincipal?: number;
+  totalRepaymentsInterest?: number;
+  totalCashInBox?: number;
   pendingApprovals: {
     totalCount: number;
     totalAmount: number;
     depositsCount: number;
     loansCount: number;
+    repaymentsCount?: number;
   };
 }

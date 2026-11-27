@@ -9,7 +9,16 @@ import LoadingButton from '../components/LoadingButton';
 
 export default function Profile() {
   const { t } = useLanguage();
-  const { members = [], deposits = [], resetData } = useData();
+  const {
+    members = [],
+    deposits = [],
+    resetData,
+    isSyncing,
+    syncStatus,
+    syncError,
+    hasLoadedData,
+    syncSnapshot,
+  } = useData();
   const toast = useToast();
 
   const [selectedMember, setSelectedMember] = useState(null);
@@ -72,7 +81,26 @@ export default function Profile() {
         </div>
 
         <div className="space-y-2">
-          {members.length === 0 ? (
+          {syncError && (
+            <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3 flex items-center justify-between gap-2 text-rose-900">
+              <span className="text-xs font-semibold truncate">{t('syncIssuePrefix')}: {syncError}</span>
+              <button
+                type="button"
+                onClick={() => syncSnapshot()}
+                disabled={isSyncing}
+                className="px-3 py-1 rounded-xl bg-rose-600 text-white text-xs font-bold shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {isSyncing ? t('syncingLabel') : t('retry')}
+              </button>
+            </div>
+          )}
+          {syncStatus === 'loading' && !hasLoadedData ? (
+            <div className="space-y-2 animate-pulse">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="bg-white h-16 rounded-2xl border border-slate-200" />
+              ))}
+            </div>
+          ) : members.length === 0 ? (
             <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-6 text-center space-y-2.5 shadow-xs">
               <div className="w-12 h-12 bg-amber-100 text-amber-700 rounded-2xl flex items-center justify-center mx-auto border border-amber-200">
                 <Users className="w-6 h-6" />
@@ -86,7 +114,9 @@ export default function Profile() {
             </div>
           ) : (
             members.map((member) => {
-              const memberBalance = memberBalanceMap.get(member.id) || 0;
+              const cs = member.cycleStats;
+              const memberBalance = cs ? Number(cs.totalDeposit ?? 0) : memberBalanceMap.get(member.id) || 0;
+              const memberOutstanding = cs ? Number(cs.totalOutstanding ?? 0) : 0;
               return (
                 <div
                   key={member.id}
@@ -113,9 +143,14 @@ export default function Profile() {
                       <span className="block text-[9px] uppercase font-bold text-emerald-700 leading-none">
                         {t('balanceLabel')}
                       </span>
-                      <span className="text-xs font-black text-emerald-900 leading-tight">
+                      <span className="text-xs font-black text-emerald-900 leading-tight block">
                         {formatCurrency(memberBalance)}
                       </span>
+                      {memberOutstanding > 0 && (
+                        <span className="block text-[9px] font-bold text-amber-700 leading-none mt-0.5">
+                          {t('dueLabel')}: {formatCurrency(memberOutstanding)}
+                        </span>
+                      )}
                     </div>
                     <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                   </div>

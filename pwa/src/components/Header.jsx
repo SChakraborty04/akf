@@ -1,5 +1,5 @@
 import React from 'react';
-import { Globe, LogOut } from 'lucide-react';
+import { ArrowLeftRight, Globe, LogOut } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
@@ -9,9 +9,10 @@ import LoadingButton from './LoadingButton';
 
 export default function Header() {
   const { language, toggleLanguage, t } = useLanguage();
-  const { logout, user } = useAuth();
+  const { logout, user, assignedGroups, clearSelectedGroup } = useAuth();
   const { groupProfile } = useData();
   const toast = useToast();
+  const canSwitchShg = user?.role === 'do' && assignedGroups.length > 1;
 
   const handleToggleLanguage = () => {
     const nextLang = language === 'en' ? 'hi' : 'en';
@@ -41,18 +42,29 @@ export default function Header() {
               {language === 'hi' ? groupProfile?.hindiName || groupProfile?.name : groupProfile?.name}
             </h1>
             <span className="text-[11px] text-emerald-200 font-medium block truncate mt-0.5">
-              {user?.username ? `@${user.username}` : (groupProfile?.district || 'SHG Member')}
+              {user?.username ? `@${user.username}` : (groupProfile?.district || t('shgMemberDefault'))}
             </span>
           </div>
         </div>
 
-        {/* Right: Language Toggle & Logout */}
-        <div className="flex items-center space-x-2 shrink-0">
+        {/* Right: Switch SHG (DO), Language Toggle & Logout */}
+        <div className="flex items-center space-x-1.5 shrink-0">
+          {canSwitchShg && (
+            <button
+              type="button"
+              onClick={clearSelectedGroup}
+              className="flex items-center space-x-1 bg-amber-500/20 hover:bg-amber-500/30 active:scale-95 text-amber-200 text-[11px] px-2 py-1.5 rounded-lg border border-amber-400/40 transition-all font-bold cursor-pointer"
+              title={t('switchShgTitle')}
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
+              <span>{t('switchShgBtn')}</span>
+            </button>
+          )}
           <LoadingButton
             onClick={handleToggleLanguage}
             spinnerClassName="w-3.5 h-3.5 text-emerald-200"
             className="flex items-center space-x-1.5 bg-emerald-700/90 hover:bg-emerald-600 active:scale-95 text-emerald-100 text-xs px-2.5 py-1.5 rounded-lg border border-emerald-600 transition-all shadow-sm font-semibold cursor-pointer"
-            title="Toggle Language (English / Hindi)"
+            title={t('toggleLanguageTitle')}
           >
             <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
             <span>{language === 'en' ? 'हिन्दी' : 'English'}</span>

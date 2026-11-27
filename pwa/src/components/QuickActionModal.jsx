@@ -20,8 +20,12 @@ import {
   getLatestAllowedMeetingDate,
   isDateAllowedForMeeting,
   getMeetingDayLabel,
+  getDepositedWeekKeySet,
+  getCycleEndState,
+  getMondayOfWeekYMD,
+  getLocalTodayYMD,
 } from '../utils/dates';
-import ShapeIcon, { getShapeMeta } from './ShapeIcon';
+import ShapeIcon, { getShapeMeta, getLocalizedShapeName } from './ShapeIcon';
 import MeetingDatePicker from './MeetingDatePicker';
 import LoadingButton from './LoadingButton';
 
@@ -32,12 +36,20 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     groupProfile,
     loanShapes = [],
     members = [],
+    deposits = [],
     loans = [],
     repayments = [],
     addDeposit,
     createLoan,
     addRepayment,
   } = useData();
+
+  const depositedWeeks = React.useMemo(() => getDepositedWeekKeySet(deposits), [deposits]);
+  const cycleEndState = React.useMemo(
+    () => getCycleEndState(groupProfile, deposits),
+    [groupProfile, deposits],
+  );
+  const { depositsPaused } = cycleEndState;
 
   const stampValue = groupProfile?.stampValue || 50;
   const maxStampsPerMember = Number(groupProfile?.maxStampsPerMember || 5);
@@ -49,7 +61,9 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   const meetingDay = groupProfile?.meetingDay;
 
   const [mode, setMode] = useState(defaultMode);
-  const [date, setDate] = useState(() => getLatestAllowedMeetingDate(meetingDay));
+  const [date, setDate] = useState(() =>
+    getLatestAllowedMeetingDate(meetingDay, getLocalTodayYMD(), { mode: defaultMode, depositedWeeks }),
+  );
   const [note, setNote] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -72,7 +86,12 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     wasOpenRef.current = true;
 
     setMode(defaultMode);
-    setDate(getLatestAllowedMeetingDate(meetingDay));
+    setDate(
+      getLatestAllowedMeetingDate(meetingDay, getLocalTodayYMD(), {
+        mode: defaultMode,
+        depositedWeeks,
+      }),
+    );
     setNote('');
     setAddedStamps([]);
     setIsSubmitting(false);
@@ -88,7 +107,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     } else {
       setSelectedMemberId('');
     }
-  }, [defaultMode, isOpen, members, meetingDay]);
+  }, [defaultMode, isOpen, members, meetingDay, depositedWeeks]);
 
   // Auto-select first active loan when member changes in repayment mode
   useEffect(() => {
@@ -112,8 +131,10 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   );
   const currentLoan = loans.find((l) => l.id === selectedLoanId);
   const currentLoanDetails = currentLoan
-    ? calculateLoanDetails(currentLoan, repayments, date)
+    ? calculateLoanDetails(currentLoan, repayments, date, language)
     : null;
+  const isSelectedWeekDeposited = Boolean(date && depositedWeeks.has(getMondayOfWeekYMD(date)));
+  const depositBlocked = mode === 'deposit' && (depositsPaused || isSelectedWeekDeposited);
 
   // Deposit calculations
   const totalDepositStamps = Object.values(memberStamps).reduce(
@@ -233,11 +254,24 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     try {
       await new Promise((resolve) => setTimeout(resolve, 140));
 
-      // 1. Validate Date (Meeting Day + No Future Dates)
-      const dateCheck = isDateAllowedForMeeting(date, meetingDay);
+      // 1. Validate Date (Flexible Weekly Meeting + 1 Deposit/Week + Cycle-End Pause)
+      if (mode === 'deposit' && depositsPaused) {
+        toast.error(t('errDepositsPausedCycleEnd'));
+        return;
+      }
+
+      const dateCheck = isDateAllowedForMeeting(date, meetingDay, getLocalTodayYMD(), {
+        mode,
+        depositedWeeks,
+        depositsPaused,
+      });
       if (!dateCheck.allowed) {
         if (dateCheck.reason === 'future') {
           toast.error(t('errFutureDate'));
+        } else if (dateCheck.reason === 'depositsPaused') {
+          toast.error(t('errDepositsPausedCycleEnd'));
+        } else if (dateCheck.reason === 'weekAlreadyDeposited') {
+          toast.error(t('errWeekAlreadyDeposited'));
         } else if (dateCheck.reason === 'notMeetingDay') {
           const dayLabel = getMeetingDayLabel(meetingDay, language) || meetingDay;
           toast.error(t('errMeetingDayOnly').replace('{day}', dayLabel));
@@ -263,7 +297,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
           return;
         }
         if (totalStampsValue > maxLoanAmount) {
-          toast.error(`Loan amount exceeds group limit of ${formatCurrency(maxLoanAmount)}`);
+          toast.error(t('errLoanLimitExceeded').replace('{limit}', formatCurrency(maxLoanAmount)));
           return;
         }
       } else if (mode === 'repayment') {
@@ -296,21 +330,21 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
 
         result = await addDeposit({
           date,
-          note: note || 'Meeting Member Savings',
+          note: note || t('defaultDepositNote'),
           memberDeposits,
           totalStamps: totalDepositStamps,
           totalAmount: totalDepositAmount,
         });
 
         if (result?.success === false) {
-          toast.error(result.error || 'Failed to record deposit');
+          toast.error(result.error || t('errDepositFailed'));
           return;
         }
         toast.success(result?.isOffline ? t('depositSavedOffline') : t('depositSuccess'));
       } else if (mode === 'loan') {
         result = await createLoan({
           memberId: selectedMemberId,
-          memberName: currentMember?.name || 'Member',
+          memberName: currentMember?.name || t('defaultMemberLabel'),
           principalAmount: totalStampsValue,
           date,
           stamps: addedStamps.map((st) => ({
@@ -320,7 +354,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
         });
 
         if (result?.success === false) {
-          toast.error(result.error || 'Failed to disburse loan');
+          toast.error(result.error || t('errLoanFailed'));
           return;
         }
         toast.success(result?.isOffline ? t('loanSavedOffline') : t('loanSuccess'));
@@ -328,7 +362,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
         result = await addRepayment({
           loanId: selectedLoanId,
           memberId: selectedMemberId,
-          memberName: currentMember?.name || 'Member',
+          memberName: currentMember?.name || t('defaultMemberLabel'),
           amountPaid: totalStampsValue,
           date,
           stamps: addedStamps.map((st) => ({
@@ -338,7 +372,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
         });
 
         if (result?.success === false) {
-          toast.error(result.error || 'Failed to record repayment');
+          toast.error(result.error || t('errRepaymentFailed'));
           return;
         }
         toast.success(result?.isOffline ? t('repaymentSavedOffline') : t('repaymentSuccess'));
@@ -346,7 +380,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
 
       onClose();
     } catch (err) {
-      toast.error(err?.message || 'Transaction failed');
+      toast.error(err?.message || t('errTransactionFailed'));
     } finally {
       setIsSubmitting(false);
     }
@@ -368,9 +402,10 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                 {mode === 'repayment' && t('loanRepayment')}
               </h2>
               <p className="text-[10px] sm:text-[11px] text-emerald-200 truncate">
-                {mode === 'deposit' && 'Member-level Stamp Deposit Table'}
-                {mode === 'loan' && 'Shape-based Loan Issuance'}
-                {mode === 'repayment' && 'Shape-based Repayment (2% Values)'}
+                {mode === 'deposit' && t('depositSubtitle')}
+                {mode === 'loan' && t('loanSubtitle')}
+                {mode === 'repayment' &&
+                  t('repaymentSubtitle').replace('{rate}', repaymentPctLabel)}
               </p>
             </div>
           </div>
@@ -457,28 +492,49 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                 {/* 1. DEPOSIT MODE: Member-Level Stamp Table                */}
                 {/* ======================================================== */}
                 {mode === 'deposit' && (
-                  <div className="space-y-3.5">
-                    {/* Meeting Date & Stamp Value Info */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                          {t('date')} <span className="text-rose-500">*</span>
-                        </label>
-                        <MeetingDatePicker
-                          value={date}
-                          onChange={setDate}
-                          meetingDay={meetingDay}
-                          mode="deposit"
-                        />
+                  <div className="space-y-3">
+                    {depositsPaused && (
+                      <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-3 text-xs font-semibold flex items-start space-x-2">
+                        <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{t('cycleEndPausedBanner')}</span>
                       </div>
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                          {t('stampValuePerStamp')}
-                        </label>
-                        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs font-black text-emerald-800 flex items-center justify-between">
-                          <span>1 Stamp =</span>
-                          <span>₹{stampValue}</span>
+                    )}
+                    {!depositsPaused && isSelectedWeekDeposited && (
+                      <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-3 text-xs font-semibold flex items-start space-x-2">
+                        <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{t('errWeekAlreadyDeposited')}</span>
+                      </div>
+                    )}
+
+                    {/* Meeting Date & Stamp Value in ONE Row */}
+                    <div>
+                      <div className="grid grid-cols-2 gap-2 items-stretch">
+                        <div className="min-w-0 flex flex-col">
+                          <label className="block text-[11px] font-bold text-slate-700 mb-1 truncate">
+                            {t('date')} <span className="text-rose-500">*</span>
+                          </label>
+                          <MeetingDatePicker
+                            value={date}
+                            onChange={setDate}
+                            meetingDay={meetingDay}
+                            mode="deposit"
+                            depositedWeeks={depositedWeeks}
+                            depositsPaused={depositsPaused}
+                            compact
+                          />
                         </div>
+                        <div className="min-w-0 flex flex-col">
+                          <label className="block text-[11px] font-bold text-slate-700 mb-1 truncate">
+                            {t('stampValuePerStamp')}
+                          </label>
+                          <div className="flex-1 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-2 text-xs font-black text-emerald-800 flex items-center justify-between gap-1">
+                            <span className="truncate">{t('oneStampEquals')}</span>
+                            <span className="shrink-0">₹{stampValue}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-medium mt-1 px-0.5 truncate">
+                        {t('flexibleWeeklyLabel')}
                       </div>
                     </div>
 
@@ -526,9 +582,9 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                       </div>
                     </div>
 
-                    {/* Members Stamps Table */}
+                    {/* Members Stamps Table (Increased Height) */}
                     <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-                      <div className="max-h-52 overflow-y-auto overflow-x-auto">
+                      <div className="h-[42vh] min-h-[260px] max-h-[420px] overflow-y-auto overflow-x-auto">
                         <table className="w-full text-left border-collapse text-xs">
                           <thead className="sticky top-0 bg-slate-100 z-10 border-b border-slate-200 text-[11px] font-extrabold text-slate-700">
                             <tr>
@@ -570,7 +626,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                     >
                                       {[...Array(maxStampsPerMember + 1).keys()].map((num) => (
                                         <option key={num} value={num}>
-                                          {num} {num === 1 ? 'stamp' : 'stamps'}
+                                          {num} {num === 1 ? t('stampSingular') : t('stampsPlural')}
                                         </option>
                                       ))}
                                     </select>
@@ -600,7 +656,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                               {t('totalStampsCount')}
                             </span>
                             <span className="font-black text-sm text-white">
-                              {totalDepositStamps} Stamps
+                              {totalDepositStamps} {t('stamps')}
                             </span>
                           </div>
                         </div>
@@ -655,7 +711,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                             {t('shapesLegendTitle')}
                           </span>
                           <span className="text-[10px] text-amber-700 font-bold bg-amber-100 px-2 py-0.5 rounded-md shrink-0">
-                            Backend Configurable
+                            {t('backendConfigurable')}
                           </span>
                         </div>
 
@@ -674,7 +730,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                 </div>
                                 <div className="min-w-0">
                                   <span className="text-[10px] font-bold text-slate-500 block truncate">
-                                    {shape.name}
+                                    {getLocalizedShapeName(shape.symbol || shape.name || shape.id, t)}
                                   </span>
                                   <span className="text-xs font-black text-slate-900 block truncate">
                                     {formatCurrency(shape.value)}
@@ -694,7 +750,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                           <span className="text-xs font-extrabold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
                             <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                             <span className="truncate">
-                              Stamps Selection ({addedStamps.length})
+                              {t('stampsSelectionTitle')} ({addedStamps.length})
                             </span>
                           </span>
                           <LoadingButton
@@ -742,7 +798,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                     >
                                       {loanShapes.map((s) => (
                                         <option key={s.id} value={s.id}>
-                                          {s.name} - {formatCurrency(s.value)}
+                                          {getLocalizedShapeName(s.symbol || s.name || s.id, t)} - {formatCurrency(s.value)}
                                         </option>
                                       ))}
                                     </select>
@@ -760,7 +816,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                     minLoaderMs={100}
                                     onClick={() => handleDeleteStampRow(stamp.id)}
                                     className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors shrink-0 flex items-center justify-center cursor-pointer"
-                                    title="Delete Stamp"
+                                    title={t('deleteStamp')}
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </LoadingButton>
@@ -774,14 +830,14 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                         <div className="bg-amber-900 text-white p-3 rounded-2xl flex items-center justify-between shadow-xs">
                           <div>
                             <span className="text-[10px] text-amber-200 uppercase font-bold block">
-                              Total Loan Amount
+                              {t('totalLoanAmount')}
                             </span>
                             <span className="text-base font-black text-white">
                               {formatCurrency(totalStampsValue)}
                             </span>
                           </div>
                           <div className="text-right text-[11px] text-amber-200 font-medium">
-                            <span>{addedStamps.length} Stamps Selected</span>
+                            <span>{t('stampsSelectedCount').replace('{count}', addedStamps.length)}</span>
                           </div>
                         </div>
 
@@ -855,7 +911,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                           >
                             {memberActiveLoans.map((loan) => (
                               <option key={loan.id} value={loan.id}>
-                                Loan #{loan.id.slice(-4)} - {formatCurrency(loan.principalAmount)} (
+                                {t('loanNumberPrefix')}{loan.id.slice(-4)} - {formatCurrency(loan.principalAmount)} (
                                 {loan.date})
                               </option>
                             ))}
@@ -865,7 +921,9 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                         {currentLoanDetails && (
                           <div className="mt-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs space-y-1">
                             <div className="flex justify-between">
-                              <span className="text-slate-500">{t('unpaidInterest')} (2%/mo):</span>
+                              <span className="text-slate-500">
+                                {t('unpaidInterest')} ({repaymentPctLabel}{t('perMonthShort')}):
+                              </span>
                               <span className="font-bold text-rose-600">
                                 {formatCurrency(currentLoanDetails.unpaidAccruedInterest)}
                               </span>
@@ -889,7 +947,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                             {t('shapesRepaymentLegendTitle')}
                           </span>
                           <span className="text-[10px] text-cyan-800 font-bold bg-cyan-100 px-2 py-0.5 rounded-md shrink-0">
-                            2% Value
+                            {t('rateValueBadge').replace('{rate}', repaymentPctLabel)}
                           </span>
                         </div>
 
@@ -914,7 +972,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                 </div>
                                 <div className="min-w-0">
                                   <span className="text-[10px] font-bold text-slate-500 block truncate">
-                                    {shape.name}
+                                    {getLocalizedShapeName(shape.symbol || shape.name || shape.id, t)}
                                   </span>
                                   <span className="text-xs font-black text-cyan-800 block truncate">
                                     {formatCurrency(repVal)}
@@ -934,7 +992,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                           <span className="text-xs font-extrabold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
                             <Coins className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
                             <span className="truncate">
-                              Repayment Stamps ({addedStamps.length})
+                              {t('repaymentStampsTitle')} ({addedStamps.length})
                             </span>
                           </span>
                           <LoadingButton
@@ -986,7 +1044,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                             : Math.round(Number(s.value || 0) * repaymentRate);
                                         return (
                                           <option key={s.id} value={s.id}>
-                                            {s.name} - {formatCurrency(repVal)} ({repaymentPctLabel} of ₹{s.value})
+                                            {getLocalizedShapeName(s.symbol || s.name || s.id, t)} - {formatCurrency(repVal)}
                                           </option>
                                         );
                                       })}
@@ -1005,7 +1063,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                     minLoaderMs={100}
                                     onClick={() => handleDeleteStampRow(stamp.id)}
                                     className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors shrink-0 flex items-center justify-center cursor-pointer"
-                                    title="Delete Stamp"
+                                    title={t('deleteStamp')}
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </LoadingButton>
@@ -1019,14 +1077,14 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                         <div className="bg-cyan-900 text-white p-3 rounded-2xl flex items-center justify-between shadow-xs">
                           <div>
                             <span className="text-[10px] text-cyan-200 uppercase font-bold block">
-                              Total Repayment Value
+                              {t('totalRepaymentValue')}
                             </span>
                             <span className="text-base font-black text-white">
                               {formatCurrency(totalStampsValue)}
                             </span>
                           </div>
                           <div className="text-right text-[11px] text-cyan-200 font-medium">
-                            <span>{addedStamps.length} Stamps Selected</span>
+                            <span>{t('stampsSelectedCount').replace('{count}', addedStamps.length)}</span>
                           </div>
                         </div>
 
@@ -1037,7 +1095,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                               <span>{t('waterfallBreakdown')}</span>
                               {repaymentWaterfall.willBeFullyPaid && (
                                 <span className="text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-bold">
-                                  Loan Cleared!
+                                  {t('loanClearedBadge')}
                                 </span>
                               )}
                             </div>
@@ -1097,8 +1155,9 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
               <LoadingButton
                 type="submit"
                 loading={isSubmitting}
+                disabled={depositBlocked}
                 loadingText={t('processing')}
-                className="flex-1 py-2.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-xl transition-colors shadow-md flex items-center justify-center space-x-1.5 cursor-pointer"
+                className="flex-1 py-2.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors shadow-md flex items-center justify-center space-x-1.5 cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>{t('submit')}</span>

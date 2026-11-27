@@ -31,7 +31,12 @@ export function calculateElapsedMonths(startDateStr, endDateStr = new Date().toI
 /**
  * Calculates detailed interest and repayment status for a specific loan
  */
-export function calculateLoanDetails(loan, repayments = [], targetDateStr = new Date().toISOString().split('T')[0]) {
+export function calculateLoanDetails(
+  loan,
+  repayments = [],
+  targetDateStr = new Date().toISOString().split('T')[0],
+  language = 'en',
+) {
   const principal = Number(loan.principalAmount || 0);
   const rate = Number(loan.monthlyInterestRate || 0.02);
   const elapsedMonths = calculateElapsedMonths(loan.date, targetDateStr);
@@ -52,10 +57,11 @@ export function calculateLoanDetails(loan, repayments = [], targetDateStr = new 
   // Month-by-month interest breakdown table array
   const monthlyBreakdown = [];
   const loanDateObj = new Date(loan.date || targetDateStr);
+  const monthLocale = language === 'hi' ? 'hi-IN' : 'en-IN';
   
   for (let i = 1; i <= elapsedMonths; i++) {
     const monthDate = new Date(loanDateObj.getFullYear(), loanDateObj.getMonth() + i - 1, 1);
-    const monthName = monthDate.toLocaleString('default', { month: 'short', year: 'numeric' });
+    const monthName = monthDate.toLocaleString(monthLocale, { month: 'short', year: 'numeric' });
     const monthlyAccrued = Math.round(principal * rate);
     monthlyBreakdown.push({
       monthIndex: i,
@@ -123,8 +129,8 @@ export function calculateDashboardSummary(deposits = [], loans = [], repayments 
  * Waterfall Repayment Processor
  * Deducts payment against Accrued Interest FIRST, then remaining to Principal Reduction.
  */
-export function processRepaymentWaterfall(loan, repayments = [], amountPaid, repaymentDate) {
-  const details = calculateLoanDetails(loan, repayments, repaymentDate);
+export function processRepaymentWaterfall(loan, repayments = [], amountPaid, repaymentDate, language = 'en') {
+  const details = calculateLoanDetails(loan, repayments, repaymentDate, language);
   const unpaidInterest = details.unpaidAccruedInterest;
 
   const payment = Number(amountPaid);

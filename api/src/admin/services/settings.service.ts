@@ -194,11 +194,19 @@ export async function createAdminUser(tx: Db, input: CreateUserInput) {
   }
 
   const passwordHash = await hashPassword(input.password);
-  const assignedIds = input.assignedGroupIds || (input.groupId ? [input.groupId] : []);
+  const assignedIds = Array.from(
+    new Set((input.assignedGroupIds || (input.groupId ? [input.groupId] : [])).filter(Boolean)),
+  );
+  const resolvedGroupId =
+    input.role === 'do'
+      ? assignedIds.length === 1
+        ? assignedIds[0]
+        : null
+      : input.groupId || (assignedIds.length > 0 ? assignedIds[0] : null);
   const [user] = await tx
     .insert(users)
     .values({
-      groupId: input.groupId || (assignedIds.length > 0 ? assignedIds[0] : null),
+      groupId: resolvedGroupId,
       assignedGroupIds: assignedIds,
       username: normalizedUsername,
       passwordHash,
@@ -212,18 +220,64 @@ export async function createAdminUser(tx: Db, input: CreateUserInput) {
 }
 
 /**
- * Updates a user's details, unlocks an account, or deactivates.
+ * Updates a user's details, role + SHG assignments, unlocks an account, or deactivates.
+ * Enforces that changing to `shg` / `operator` is allowed only when exactly 1 SHG is assigned.
  */
 export async function updateAdminUser(tx: Db, userId: string, patch: UpdateUserInput) {
+  const [existing] = await tx.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!existing) throw notFound('User');
+
+  const nextRole = patch.role ?? existing.role;
   const updateData: Record<string, any> = {};
+
   if (patch.fullName !== undefined) updateData.fullName = patch.fullName.trim();
   if (patch.role !== undefined) updateData.role = patch.role;
-  if (patch.groupId !== undefined) updateData.groupId = patch.groupId || null;
-  if (patch.assignedGroupIds !== undefined) updateData.assignedGroupIds = patch.assignedGroupIds;
   if (patch.isActive !== undefined) updateData.isActive = patch.isActive;
   if (patch.unlockAccount) {
     updateData.lockedUntil = null;
     updateData.failedLoginCount = 0;
+  }
+
+  const roleOrGroupsTouched =
+    patch.role !== undefined || patch.groupId !== undefined || patch.assignedGroupIds !== undefined;
+
+  if (roleOrGroupsTouched) {
+    const rawAssigned =
+      patch.assignedGroupIds !== undefined
+        ? patch.assignedGroupIds
+        : patch.groupId !== undefined
+          ? patch.groupId
+            ? [patch.groupId]
+            : []
+          : existing.assignedGroupIds && existing.assignedGroupIds.length > 0
+            ? existing.assignedGroupIds
+            : existing.groupId
+              ? [existing.groupId]
+              : [];
+
+    const uniqueAssigned = Array.from(new Set((rawAssigned ?? []).filter((id): id is string => Boolean(id))));
+
+    if (nextRole === 'shg' || nextRole === 'operator') {
+      if (uniqueAssigned.length !== 1) {
+        throw unprocessable(
+          `SHG Operator role requires exactly 1 assigned SHG (found ${uniqueAssigned.length})`,
+          'SINGLE_SHG_REQUIRED',
+          { assignedCount: uniqueAssigned.length },
+        );
+      }
+      updateData.groupId = uniqueAssigned[0];
+      updateData.assignedGroupIds = uniqueAssigned;
+    } else if (nextRole === 'do') {
+      if (uniqueAssigned.length === 0) {
+        throw unprocessable('Development Officer (DO) requires at least 1 assigned SHG', 'SHG_REQUIRED');
+      }
+      updateData.assignedGroupIds = uniqueAssigned;
+      updateData.groupId = uniqueAssigned.length === 1 ? uniqueAssigned[0] : null;
+    } else {
+      // Global roles (admin, super_admin, viewer)
+      updateData.groupId = null;
+      updateData.assignedGroupIds = [];
+    }
   }
 
   const [user] = await tx.update(users).set(updateData).where(eq(users.id, userId)).returning();

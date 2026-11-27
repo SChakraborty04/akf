@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { processRepaymentWaterfall } from '../utils/calculations';
 import { getLocalTodayYMD } from '../utils/dates';
 import { api } from '../api/client';
@@ -6,14 +6,15 @@ import { useAuth } from './AuthContext';
 
 const isNetworkFailure = (err) =>
   !err?.status &&
-  (err?.message?.includes('Failed to fetch') ||
+  (err?.name === 'AbortError' ||
+    err?.message?.includes('Failed to fetch') ||
     err?.message?.includes('NetworkError') ||
     !navigator.onLine ||
     err instanceof TypeError);
 
 const DataContext = createContext();
 
-const LOCAL_STORAGE_KEY = 'lakshi_shg_data';
+const CACHE_KEY_PREFIX = 'lakshi_shg_data_v2_';
 
 const isUUID = (str) =>
   typeof str === 'string' &&
@@ -47,78 +48,94 @@ export const EMPTY_GROUP_DATA = {
   repayments: [],
   ledger: [],
   members: [],
+  summary: null,
 };
 
+function cacheKeyFor(userId, groupId) {
+  if (!userId) return null;
+  return groupId ? `${CACHE_KEY_PREFIX}${userId}_${groupId}` : `${CACHE_KEY_PREFIX}${userId}`;
+}
+
+function loadCachedData(userId, groupId) {
+  const key = cacheKeyFor(userId, groupId);
+  if (!key) return null;
+  try {
+    const saved = localStorage.getItem(key);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved);
+    const hasLegacySeed =
+      (parsed.members || []).some(
+        (m) => typeof m.id === 'string' && m.id.startsWith('m') && !m.id.includes('-')
+      ) || parsed.groupProfile?.name === 'Lakshi Group';
+    if (hasLegacySeed) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    return {
+      groupProfile: parsed.groupProfile || EMPTY_GROUP_DATA.groupProfile,
+      loanShapes: parsed.loanShapes?.length > 0 ? parsed.loanShapes : DEFAULT_LOAN_SHAPES,
+      deposits: Array.isArray(parsed.deposits) ? parsed.deposits : [],
+      loans: (parsed.loans || []).map((l) => ({
+        ...l,
+        status: l.status?.toLowerCase() === 'paid' ? 'Paid' : 'Active',
+      })),
+      repayments: Array.isArray(parsed.repayments) ? parsed.repayments : [],
+      ledger: (parsed.ledger || []).map((item) => ({
+        ...item,
+        type: item.type
+          ? item.type.charAt(0).toUpperCase() + item.type.slice(1).toLowerCase()
+          : 'Deposit',
+      })),
+      members: Array.isArray(parsed.members) ? parsed.members : [],
+      summary: parsed.summary || null,
+    };
+  } catch (e) {
+    console.error('Error loading SHG data from localStorage:', e);
+    return null;
+  }
+}
+
 export function DataProvider({ children }) {
-  const { isAuthenticated, user } = useAuth();
+  const { isAuthenticated, user, selectedGroupId, needsGroupSelection } = useAuth();
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'error'
+  const [syncError, setSyncError] = useState(null);
 
-  const [data, setData] = useState(() => {
-    try {
-      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-
-        // Discard any stale legacy mock seed data (e.g. member IDs 'm1', 'm2' or old 'Lakshi Group' mock)
-        const hasLegacySeed =
-          (parsed.members || []).some(
-            (m) => typeof m.id === 'string' && m.id.startsWith('m') && !m.id.includes('-')
-          ) || parsed.groupProfile?.name === 'Lakshi Group';
-
-        if (hasLegacySeed) {
-          localStorage.removeItem(LOCAL_STORAGE_KEY);
-          return EMPTY_GROUP_DATA;
-        }
-
-        const members = Array.isArray(parsed.members) ? parsed.members : [];
-
-        const loans = (parsed.loans || []).map((l) => ({
-          ...l,
-          status: l.status?.toLowerCase() === 'paid' ? 'Paid' : 'Active',
-        }));
-
-        const repayments = Array.isArray(parsed.repayments) ? parsed.repayments : [];
-        const deposits = Array.isArray(parsed.deposits) ? parsed.deposits : [];
-        const ledger = (parsed.ledger || []).map((item) => ({
-          ...item,
-          type: item.type
-            ? item.type.charAt(0).toUpperCase() + item.type.slice(1).toLowerCase()
-            : 'Deposit',
-        }));
-
-        return {
-          groupProfile: parsed.groupProfile || EMPTY_GROUP_DATA.groupProfile,
-          loanShapes: parsed.loanShapes || DEFAULT_LOAN_SHAPES,
-          deposits,
-          loans,
-          repayments,
-          ledger,
-          members,
-        };
-      }
-    } catch (e) {
-      console.error('Error loading SHG data from localStorage:', e);
-    }
-    return EMPTY_GROUP_DATA;
-  });
-
-  // Sync to localStorage on state changes
+  const [data, setData] = useState(
+    () => loadCachedData(user?.id, selectedGroupId) || EMPTY_GROUP_DATA
+  );
+  const dataRef = useRef(data);
   useEffect(() => {
-    try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {
-      console.error('Error saving Lakshi SHG data to localStorage:', e);
-    }
+    dataRef.current = data;
   }, [data]);
 
-  // Synchronize authoritative state from API
-  const syncSnapshot = useCallback(async () => {
+  // Persist to per-user + per-SHG localStorage key
+  useEffect(() => {
+    const key = cacheKeyFor(user?.id, selectedGroupId || data.groupProfile?.id);
+    if (!key || !data.groupProfile?.id) return;
+    try {
+      localStorage.setItem(key, JSON.stringify(data));
+    } catch (e) {
+      console.error('Error saving SHG data to localStorage:', e);
+    }
+  }, [data, user?.id, selectedGroupId]);
+
+  // Synchronize authoritative state from API (stable reference via dataRef, preserves valid data on error)
+  const syncSnapshot = useCallback(async (targetUserId, targetGroupId) => {
+    const activeUserId = targetUserId ?? user?.id;
+    const activeGroupId = targetGroupId ?? selectedGroupId;
     if (!api.getToken()) return { success: false, error: 'Not authenticated' };
+    if (user?.role === 'do' && !activeGroupId) {
+      return { success: false, error: 'Select an SHG to continue' };
+    }
 
     setIsSyncing(true);
+    setSyncStatus('loading');
+    setSyncError(null);
+
     try {
       const snapshot = await api.getSnapshot();
-      if (!snapshot) return { success: false, error: 'Empty snapshot from server' };
+      if (!snapshot) throw new Error('Empty snapshot from server');
 
       const normalizedMembers = snapshot.members || [];
 
@@ -159,39 +176,65 @@ export function DataProvider({ children }) {
           : 'Deposit',
       }));
 
+      const prev = dataRef.current;
       const freshData = {
-        groupProfile: snapshot.groupProfile || data.groupProfile,
-        loanShapes: normalizedShapes.length > 0 ? normalizedShapes : data.loanShapes,
-        members: normalizedMembers, // Strictly authoritative: 0 members on server means 0 members in PWA
+        groupProfile: snapshot.groupProfile || prev.groupProfile,
+        loanShapes: normalizedShapes.length > 0 ? normalizedShapes : prev.loanShapes,
+        members: normalizedMembers,
         deposits: normalizedDeposits,
         loans: normalizedLoans,
         repayments: normalizedRepayments,
         ledger: normalizedLedger,
+        summary: snapshot.summary || null,
       };
 
       setData(freshData);
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(freshData));
+      const key = cacheKeyFor(activeUserId, activeGroupId || freshData.groupProfile?.id);
+      if (key && freshData.groupProfile?.id) {
+        try {
+          localStorage.setItem(key, JSON.stringify(freshData));
+        } catch {
+          // ignore
+        }
+      }
+      setSyncStatus('ready');
       return { success: true };
     } catch (err) {
-      console.warn('[PWA Data] Server sync skipped or offline, using cached store:', err);
-      return { success: false, error: err?.message || 'Failed to sync from server' };
+      const msg = err?.message || 'Failed to sync from server';
+      console.warn('[PWA Data] Sync failed, preserving existing data:', err);
+      setSyncError(msg);
+      setSyncStatus('error');
+      return { success: false, error: msg };
     } finally {
       setIsSyncing(false);
     }
-  }, [data.groupProfile, data.loanShapes]);
+  }, [user?.id, user?.role, selectedGroupId]);
 
-  // Sync snapshot when operator is authenticated
+  // Hydrate cache immediately on login / user switch / SHG switch, then refresh live from DB
   useEffect(() => {
-    if (isAuthenticated && api.getToken()) {
-      syncSnapshot();
+    if (!isAuthenticated || !user?.id || !api.getToken() || needsGroupSelection) {
+      setData(EMPTY_GROUP_DATA);
+      setSyncStatus('idle');
+      setSyncError(null);
+      return;
     }
-  }, [isAuthenticated, user?.id]);
+
+    const cached = loadCachedData(user.id, selectedGroupId);
+    if (cached && cached.groupProfile?.id) {
+      setData(cached);
+      setSyncStatus('ready');
+    } else {
+      setData(EMPTY_GROUP_DATA);
+      setSyncStatus('loading');
+    }
+
+    syncSnapshot(user.id, selectedGroupId);
+  }, [isAuthenticated, user?.id, selectedGroupId, needsGroupSelection, syncSnapshot]);
 
   // -------------------------------------------------------------
   // CRUD Actions (End-to-End API Connected with Offline Fallback)
   // -------------------------------------------------------------
 
-  // 1. Add Group/Member Deposit
   const addDeposit = async ({ date, note, memberDeposits, totalStamps, totalAmount, amount }) => {
     const depositDate = date || getLocalTodayYMD();
     const finalAmount = Number(totalAmount ?? amount ?? 0);
@@ -199,7 +242,6 @@ export function DataProvider({ children }) {
     const depositNote = note || 'Meeting Member Savings';
     const contributingMembers = (memberDeposits || []).filter((m) => Number(m.stamps) > 0);
 
-    // Check if we can submit to remote API
     const canUseApi =
       api.getToken() &&
       contributingMembers.length > 0 &&
@@ -207,18 +249,15 @@ export function DataProvider({ children }) {
 
     if (canUseApi) {
       try {
-        const payload = {
+        const res = await api.createDeposit({
           date: depositDate,
           note: depositNote,
           items: contributingMembers.map((m) => ({
             memberId: m.memberId,
             stamps: Number(m.stamps),
           })),
-        };
-
-        const res = await api.createDeposit(payload);
+        });
         if (res) {
-          // Re-sync snapshot to pull authoritative server IDs and ledger
           await syncSnapshot();
           return { success: true, isOffline: false, data: res };
         }
@@ -230,7 +269,6 @@ export function DataProvider({ children }) {
       }
     }
 
-    // Local Optimistic Fallback (if offline or non-UUID seed data)
     const depositId = 'dep-' + Date.now();
     const newDeposit = {
       id: depositId,
@@ -242,61 +280,85 @@ export function DataProvider({ children }) {
       memberDeposits: memberDeposits || [],
     };
 
-    let newLedgerEntries = [];
-    if (contributingMembers.length > 0) {
-      newLedgerEntries = contributingMembers.map((m, idx) => ({
-        id: `led-${Date.now()}-${idx}-${m.memberId}`,
-        type: 'Deposit',
-        amount: Number(m.amount),
-        date: depositDate,
-        memberId: m.memberId,
-        memberName: m.memberName,
-        stamps: m.stamps,
-        depositId: depositId,
-        description: `Deposit - ${m.memberName} (${m.stamps} ${m.stamps === 1 ? 'stamp' : 'stamps'})`,
-      }));
-    } else {
-      newLedgerEntries = [
-        {
-          id: 'led-' + Date.now(),
-          type: 'Deposit',
-          amount: finalAmount,
-          date: depositDate,
-          depositId: depositId,
-          description: depositNote,
-        },
-      ];
-    }
+    const newLedgerEntries =
+      contributingMembers.length > 0
+        ? contributingMembers.map((m, idx) => ({
+            id: `led-${Date.now()}-${idx}-${m.memberId}`,
+            type: 'Deposit',
+            amount: Number(m.amount),
+            date: depositDate,
+            memberId: m.memberId,
+            memberName: m.memberName,
+            stamps: m.stamps,
+            depositId,
+            description: `Deposit - ${m.memberName} (${m.stamps} ${m.stamps === 1 ? 'stamp' : 'stamps'})`,
+          }))
+        : [
+            {
+              id: 'led-' + Date.now(),
+              type: 'Deposit',
+              amount: finalAmount,
+              date: depositDate,
+              depositId,
+              description: depositNote,
+            },
+          ];
 
-    setData((prev) => ({
-      ...prev,
-      deposits: [newDeposit, ...prev.deposits],
-      ledger: [...newLedgerEntries, ...prev.ledger],
-    }));
+    const deltaByMember = new Map(
+      contributingMembers.map((m) => [m.memberId, { stamps: Number(m.stamps), amount: Number(m.amount) }])
+    );
+
+    setData((prev) => {
+      const prevCycle = prev.groupProfile?.cycle;
+      const nextCycle = prevCycle
+        ? {
+            ...prevCycle,
+            totalDeposit: Number(prevCycle.totalDeposit ?? 0) + finalAmount,
+            totalStamps: Number(prevCycle.totalStamps ?? 0) + finalStamps,
+            currentBalance: Number(prevCycle.currentBalance ?? 0) + finalAmount,
+          }
+        : undefined;
+      return {
+        ...prev,
+        groupProfile: nextCycle ? { ...prev.groupProfile, cycle: nextCycle } : prev.groupProfile,
+        members: prev.members.map((m) => {
+          const d = deltaByMember.get(m.id);
+          if (!d || !m.cycleStats) return m;
+          return {
+            ...m,
+            cycleStats: {
+              ...m.cycleStats,
+              totalDeposit: Number(m.cycleStats.totalDeposit ?? 0) + d.amount,
+              totalStamps: Number(m.cycleStats.totalStamps ?? 0) + d.stamps,
+              currentBalance: Number(m.cycleStats.currentBalance ?? 0) + d.amount,
+            },
+          };
+        }),
+        deposits: [newDeposit, ...prev.deposits],
+        ledger: [...newLedgerEntries, ...prev.ledger],
+      };
+    });
 
     return { success: true, isOffline: Boolean(api.getToken()), data: newDeposit };
   };
 
-  // 2. Create Member Loan
   const createLoan = async ({ memberId, memberName, principalAmount, date, stamps }) => {
     const loanDate = date || getLocalTodayYMD();
     const loanPrincipal = Number(principalAmount);
-    const member = data.members.find((m) => m.id === memberId);
+    const member = dataRef.current.members.find((m) => m.id === memberId);
     const resolvedMemberName = memberName || member?.name || 'Member';
 
     const canUseApi = api.getToken() && isUUID(memberId) && (stamps || []).length > 0;
 
     if (canUseApi) {
       try {
-        const payload = {
+        const res = await api.createLoan({
           memberId,
           date: loanDate,
           stamps: stamps.map((st) => ({
             shape: st.shape || st.shapeId || st.code,
           })),
-        };
-
-        const res = await api.createLoan(payload);
+        });
         if (res) {
           await syncSnapshot();
           return { success: true, isOffline: false, data: res };
@@ -309,16 +371,12 @@ export function DataProvider({ children }) {
       }
     }
 
-    // Local Optimistic Fallback
     const loanId = 'loan-' + Date.now();
     const ledgerId = 'led-' + Date.now();
-
     const stampsSummary = (stamps || [])
       .map((s) => {
-        const shapeName = s.shape || s.shapeId
-          ? (s.shape || s.shapeId).charAt(0).toUpperCase() + (s.shape || s.shapeId).slice(1)
-          : 'Stamp';
-        return shapeName;
+        const raw = s.shape || s.shapeId;
+        return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Stamp';
       })
       .join(', ');
 
@@ -328,7 +386,7 @@ export function DataProvider({ children }) {
       memberName: resolvedMemberName,
       principalAmount: loanPrincipal,
       date: loanDate,
-      monthlyInterestRate: Number(data.groupProfile?.monthlyInterestRate ?? 0.02),
+      monthlyInterestRate: Number(dataRef.current.groupProfile?.monthlyInterestRate ?? 0.02),
       status: 'Active',
       approvalStatus: 'approved',
       stamps: stamps || [],
@@ -341,49 +399,70 @@ export function DataProvider({ children }) {
       date: loanDate,
       memberId,
       memberName: resolvedMemberName,
-      loanId: loanId,
+      loanId,
       description: `Loan Disbursed - ${resolvedMemberName}${stampsSummary ? ` (${stampsSummary})` : ''}`,
     };
 
-    setData((prev) => ({
-      ...prev,
-      loans: [newLoan, ...prev.loans],
-      ledger: [newLedgerEntry, ...prev.ledger],
-    }));
+    setData((prev) => {
+      const prevCycle = prev.groupProfile?.cycle;
+      const nextCycle = prevCycle
+        ? {
+            ...prevCycle,
+            totalNumberOfLoans: Number(prevCycle.totalNumberOfLoans ?? 0) + 1,
+            totalLoan: Number(prevCycle.totalLoan ?? 0) + loanPrincipal,
+            totalOutstanding: Number(prevCycle.totalOutstanding ?? 0) + loanPrincipal,
+            currentBalance: Number(prevCycle.currentBalance ?? 0) - loanPrincipal,
+          }
+        : undefined;
+      return {
+        ...prev,
+        groupProfile: nextCycle ? { ...prev.groupProfile, cycle: nextCycle } : prev.groupProfile,
+        members: prev.members.map((m) =>
+          m.id === memberId && m.cycleStats
+            ? {
+                ...m,
+                cycleStats: {
+                  ...m.cycleStats,
+                  totalNumberOfLoans: Number(m.cycleStats.totalNumberOfLoans ?? 0) + 1,
+                  totalLoan: Number(m.cycleStats.totalLoan ?? 0) + loanPrincipal,
+                  totalOutstanding: Number(m.cycleStats.totalOutstanding ?? 0) + loanPrincipal,
+                },
+              }
+            : m
+        ),
+        loans: [newLoan, ...prev.loans],
+        ledger: [newLedgerEntry, ...prev.ledger],
+      };
+    });
 
     return { success: true, isOffline: Boolean(api.getToken()), data: newLoan };
   };
 
-  // 3. Add Loan Repayment
   const addRepayment = async ({ loanId, memberId, memberName, amountPaid, date, stamps }) => {
     const repaymentDate = date || getLocalTodayYMD();
-    const targetLoan = data.loans.find((l) => l.id === loanId);
+    const current = dataRef.current;
+    const targetLoan = current.loans.find((l) => l.id === loanId);
     if (!targetLoan) {
       return { success: false, error: 'Target loan not found' };
     }
 
     const resolvedMemberId = memberId || targetLoan.memberId;
-    const resolvedMember = data.members.find((m) => m.id === resolvedMemberId);
+    const resolvedMember = current.members.find((m) => m.id === resolvedMemberId);
     const resolvedMemberName =
       memberName || targetLoan.memberName || resolvedMember?.name || 'Member';
 
-    const canUseApi =
-      api.getToken() &&
-      isUUID(loanId) &&
-      (stamps || []).length > 0;
+    const canUseApi = api.getToken() && isUUID(loanId) && (stamps || []).length > 0;
 
     if (canUseApi) {
       try {
-        const payload = {
+        const res = await api.createRepayment({
           loanId,
           memberId: isUUID(resolvedMemberId) ? resolvedMemberId : undefined,
           date: repaymentDate,
           stamps: stamps.map((st) => ({
             shape: st.shape || st.shapeId || st.code,
           })),
-        };
-
-        const res = await api.createRepayment(payload);
+        });
         if (res) {
           await syncSnapshot();
           return { success: true, isOffline: false, data: res };
@@ -396,10 +475,9 @@ export function DataProvider({ children }) {
       }
     }
 
-    // Local Optimistic Fallback with Waterfall Calculation
     const waterfall = processRepaymentWaterfall(
       targetLoan,
-      data.repayments,
+      current.repayments,
       amountPaid,
       repaymentDate
     );
@@ -409,7 +487,7 @@ export function DataProvider({ children }) {
 
     const newRepayment = {
       id: repaymentId,
-      loanId: loanId,
+      loanId,
       memberId: resolvedMemberId,
       memberName: resolvedMemberName,
       amountPaid: waterfall.amountPaid,
@@ -427,40 +505,73 @@ export function DataProvider({ children }) {
       date: repaymentDate,
       memberId: resolvedMemberId,
       memberName: resolvedMemberName,
-      loanId: loanId,
+      loanId,
       description: `Loan Repayment - ${resolvedMemberName} (Int: ₹${waterfall.interestDeducted}, Prin: ₹${waterfall.principalDeducted})`,
     };
 
-    const updatedLoans = data.loans.map((loan) => {
-      if (loan.id === loanId) {
-        return {
-          ...loan,
-          status: waterfall.willBeFullyPaid ? 'Paid' : 'Active',
-        };
-      }
-      return loan;
-    });
+    setData((prev) => {
+      const prevCycle = prev.groupProfile?.cycle;
+      const nextCycle = prevCycle
+        ? {
+            ...prevCycle,
+            totalRepaymentsPrincipal:
+              Number(prevCycle.totalRepaymentsPrincipal ?? 0) + waterfall.principalDeducted,
+            totalRepaymentsInterest:
+              Number(prevCycle.totalRepaymentsInterest ?? 0) + waterfall.interestDeducted,
+            totalOutstanding: Math.max(
+              0,
+              Number(prevCycle.totalOutstanding ?? 0) - waterfall.principalDeducted
+            ),
+            currentBalance: Number(prevCycle.currentBalance ?? 0) + waterfall.amountPaid,
+          }
+        : undefined;
 
-    setData((prev) => ({
-      ...prev,
-      loans: updatedLoans,
-      repayments: [newRepayment, ...prev.repayments],
-      ledger: [newLedgerEntry, ...prev.ledger],
-    }));
+      return {
+        ...prev,
+        groupProfile: nextCycle ? { ...prev.groupProfile, cycle: nextCycle } : prev.groupProfile,
+        members: prev.members.map((m) =>
+          m.id === resolvedMemberId && m.cycleStats
+            ? {
+                ...m,
+                cycleStats: {
+                  ...m.cycleStats,
+                  totalRepaymentsPrincipal:
+                    Number(m.cycleStats.totalRepaymentsPrincipal ?? 0) + waterfall.principalDeducted,
+                  totalRepaymentsInterest:
+                    Number(m.cycleStats.totalRepaymentsInterest ?? 0) + waterfall.interestDeducted,
+                  totalRepaid: Number(m.cycleStats.totalRepaid ?? 0) + waterfall.amountPaid,
+                  totalOutstanding: Math.max(
+                    0,
+                    Number(m.cycleStats.totalOutstanding ?? 0) - waterfall.principalDeducted
+                  ),
+                },
+              }
+            : m
+        ),
+        loans: prev.loans.map((loan) =>
+          loan.id === loanId
+            ? { ...loan, status: waterfall.willBeFullyPaid ? 'Paid' : 'Active' }
+            : loan
+        ),
+        repayments: [newRepayment, ...prev.repayments],
+        ledger: [newLedgerEntry, ...prev.ledger],
+      };
+    });
 
     return { success: true, isOffline: Boolean(api.getToken()), data: newRepayment };
   };
 
-  // 4. Reset Data / Re-sync from server
   const resetData = async () => {
     if (api.getToken()) {
-      const result = await syncSnapshot();
-      return result;
+      return syncSnapshot();
     }
-    localStorage.removeItem(LOCAL_STORAGE_KEY);
+    const key = cacheKeyFor(user?.id, selectedGroupId);
+    if (key) localStorage.removeItem(key);
     setData(EMPTY_GROUP_DATA);
     return { success: true };
   };
+
+  const hasLoadedData = Boolean(data.groupProfile?.id);
 
   return (
     <DataContext.Provider
@@ -472,7 +583,11 @@ export function DataProvider({ children }) {
         repayments: data.repayments,
         ledger: data.ledger,
         members: data.members,
+        summary: data.summary,
         isSyncing,
+        syncStatus,
+        syncError,
+        hasLoadedData,
         syncSnapshot,
         addDeposit,
         createLoan,

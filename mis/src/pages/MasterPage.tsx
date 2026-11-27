@@ -30,6 +30,57 @@ import {
 import { api } from '../api/client';
 import type { SHGGroup, MISUser, LocationHierarchy, MasterLocation } from '../types';
 
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+
+function getTodayIST(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function getWeekdayNameFromYMD(ymd: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return 'Monday';
+  const [y, m, d] = ymd.split('-').map(Number);
+  return WEEKDAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] || 'Monday';
+}
+
+function addDaysYMD(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+/**
+ * Monday-aligned cycle week calculator matching backend `getCycleWeekInfo`.
+ * Week 1 begins on the first Monday on or after `startDateYmd`.
+ */
+function calculateCycleWeekFromStartDate(startDateYmd: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDateYmd)) {
+    return { weekNumber: null as number | null, isPreCycle: false, week1Monday: '' };
+  }
+  const today = getTodayIST();
+  const [sy, sm, sd] = startDateYmd.split('-').map(Number);
+  const startDow = new Date(Date.UTC(sy, sm - 1, sd)).getUTCDay();
+  const offsetToMonday = (1 - startDow + 7) % 7;
+  const week1Monday = addDaysYMD(startDateYmd, offsetToMonday);
+
+  const [ty, tm, td] = today.split('-').map(Number);
+  const todayDow = new Date(Date.UTC(ty, tm - 1, td)).getUTCDay();
+  const diffToTodayMonday = (todayDow + 6) % 7;
+  const todayWeekMonday = addDaysYMD(today, -diffToTodayMonday);
+
+  const tMs = Date.parse(`${todayWeekMonday}T00:00:00Z`);
+  const w1Ms = Date.parse(`${week1Monday}T00:00:00Z`);
+  const diffDays = Math.round((tMs - w1Ms) / 86400000);
+
+  if (diffDays < 0) {
+    return { weekNumber: null, isPreCycle: true, week1Monday };
+  }
+  return { weekNumber: Math.floor(diffDays / 7) + 1, isPreCycle: false, week1Monday };
+}
+
 export const MasterPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'shg' | 'members' | 'excel' | 'users' | 'locations'>('shg');
   const [shgs, setShgs] = useState<SHGGroup[]>([]);
@@ -47,6 +98,7 @@ export const MasterPage: React.FC = () => {
   const [locFilterState, setLocFilterState] = useState('');
   const [locFilterDistrict, setLocFilterDistrict] = useState('');
   const [locFilterBlock, setLocFilterBlock] = useState('');
+  const [locFilterPanchayat, setLocFilterPanchayat] = useState('');
   const [showLocationModal, setShowLocationModal] = useState(false);
   const [editingLocation, setEditingLocation] = useState<MasterLocation | null>(null);
   const [locFormState, setLocFormState] = useState<{
@@ -106,6 +158,7 @@ export const MasterPage: React.FC = () => {
     block: string;
     panchayat: string;
     village: string;
+    tola: string;
     address: string;
   }>({
     open: false,
@@ -115,27 +168,29 @@ export const MasterPage: React.FC = () => {
     block: '',
     panchayat: '',
     village: '',
+    tola: '',
     address: '',
   });
 
   // New SHG Form State
+  const initialStartDate = getTodayIST();
   const [shgForm, setShgForm] = useState({
     name: '',
     hindiName: '',
-    state: 'Bihar',
-    district: 'Patna',
-    block: 'Phulwari Sharif',
-    panchayat: 'Rampur',
-    village: 'Rampur',
+    state: '',
+    district: '',
+    block: '',
+    panchayat: '',
+    village: '',
+    tola: '',
     address: '',
     stampValue: 50,
     maxStampsPerMember: 5,
-    maxLoanAmount: 50000,
     monthlyInterestRate: '0.0200',
     repaymentStampRate: '0.0200',
-    meetingDay: 'Monday',
+    meetingDay: getWeekdayNameFromYMD(initialStartDate),
     cycleNo: 1,
-    durationWeeks: 50,
+    startDate: initialStartDate,
     operatorUsername: '',
     operatorPassword: '',
     operatorFullName: '',
@@ -214,6 +269,23 @@ export const MasterPage: React.FC = () => {
     user: null,
     newPass: '',
   });
+  const [editUserModal, setEditUserModal] = useState<{
+    open: boolean;
+    user: MISUser | null;
+    fullName: string;
+    role: 'super_admin' | 'admin' | 'do' | 'shg' | 'operator' | 'viewer';
+    assignedGroupIds: string[];
+    isActive: boolean;
+    saving: boolean;
+  }>({
+    open: false,
+    user: null,
+    fullName: '',
+    role: 'shg',
+    assignedGroupIds: [],
+    isActive: true,
+    saving: false,
+  });
   const [showPass, setShowPass] = useState(false);
 
   useEffect(() => {
@@ -280,14 +352,27 @@ export const MasterPage: React.FC = () => {
       showNotification('error', 'Please enter SHG Name.');
       return;
     }
-    if (!shgForm.state.trim() || !shgForm.district.trim() || !shgForm.block.trim() || !shgForm.panchayat.trim()) {
-      showNotification('error', 'State, District, Block, and Panchayat are required for Geographic Hierarchy.');
+    if (
+      !shgForm.state.trim() ||
+      !shgForm.district.trim() ||
+      !shgForm.block.trim() ||
+      !shgForm.panchayat.trim() ||
+      !shgForm.village.trim()
+    ) {
+      showNotification('error', 'State, District, Block, Gram Panchayat, and Village are required.');
+      return;
+    }
+    if (!shgForm.startDate || !/^\d{4}-\d{2}-\d{2}$/.test(shgForm.startDate)) {
+      showNotification('error', 'Please choose a valid Cycle Start Date.');
       return;
     }
     if (provisionOperatorWithShg && (!shgForm.operatorUsername.trim() || !shgForm.operatorPassword.trim())) {
       showNotification('error', 'Operator Username and Initial Password are required when provisioning an operator.');
       return;
     }
+
+    const derivedMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
+    const parsedCycleNo = Math.max(1, Math.round(Number(shgForm.cycleNo) || 1));
 
     try {
       setLoading(true);
@@ -298,17 +383,17 @@ export const MasterPage: React.FC = () => {
         district: shgForm.district.trim(),
         block: shgForm.block.trim(),
         panchayat: shgForm.panchayat.trim(),
-        village: shgForm.village?.trim() || undefined,
+        village: shgForm.village.trim(),
+        tola: shgForm.tola?.trim() || undefined,
         address: shgForm.address?.trim() || undefined,
         stampValue: Number(shgForm.stampValue),
         maxStampsPerMember: Number(shgForm.maxStampsPerMember),
-        maxLoanAmount: Number(shgForm.maxLoanAmount),
         monthlyInterestRate: shgForm.monthlyInterestRate,
         repaymentStampRate: shgForm.repaymentStampRate,
-        meetingDay: shgForm.meetingDay,
+        meetingDay: derivedMeetingDay,
         approvalRequired: true,
-        cycleNo: Number(shgForm.cycleNo),
-        durationWeeks: Number(shgForm.durationWeeks),
+        cycleNo: parsedCycleNo,
+        startDate: shgForm.startDate,
         group: {
           name: shgForm.name.trim(),
           hindiName: shgForm.hindiName?.trim() || undefined,
@@ -316,19 +401,19 @@ export const MasterPage: React.FC = () => {
           district: shgForm.district.trim(),
           block: shgForm.block.trim(),
           panchayat: shgForm.panchayat.trim(),
-          village: shgForm.village?.trim() || undefined,
+          village: shgForm.village.trim(),
+          tola: shgForm.tola?.trim() || undefined,
           address: shgForm.address?.trim() || undefined,
           stampValue: Number(shgForm.stampValue),
           maxStampsPerMember: Number(shgForm.maxStampsPerMember),
-          maxLoanAmount: Number(shgForm.maxLoanAmount),
           monthlyInterestRate: shgForm.monthlyInterestRate,
           repaymentStampRate: shgForm.repaymentStampRate,
-          meetingDay: shgForm.meetingDay,
+          meetingDay: derivedMeetingDay,
           approvalRequired: true,
         },
         cycle: {
-          cycleNo: Number(shgForm.cycleNo),
-          durationWeeks: Number(shgForm.durationWeeks),
+          cycleNo: parsedCycleNo,
+          startDate: shgForm.startDate,
         },
       };
 
@@ -352,23 +437,24 @@ export const MasterPage: React.FC = () => {
       }
 
       // reset form
+      const resetDate = getTodayIST();
       setShgForm({
         name: '',
         hindiName: '',
-        state: 'Bihar',
-        district: 'Patna',
-        block: 'Phulwari Sharif',
-        panchayat: 'Rampur',
-        village: 'Rampur',
+        state: '',
+        district: '',
+        block: '',
+        panchayat: '',
+        village: '',
+        tola: '',
         address: '',
         stampValue: 50,
         maxStampsPerMember: 5,
-        maxLoanAmount: 50000,
         monthlyInterestRate: '0.0200',
         repaymentStampRate: '0.0200',
-        meetingDay: 'Monday',
+        meetingDay: getWeekdayNameFromYMD(resetDate),
         cycleNo: 1,
-        durationWeeks: 50,
+        startDate: resetDate,
         operatorUsername: '',
         operatorPassword: '',
         operatorFullName: '',
@@ -643,6 +729,82 @@ export const MasterPage: React.FC = () => {
     }
   };
 
+  const openEditUserModal = (user: MISUser) => {
+    const initialGroups = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(user.assignedGroupIds) ? user.assignedGroupIds : []),
+          ...(user.groupId ? [user.groupId] : []),
+        ].filter(Boolean)
+      )
+    );
+    setUserShgState('');
+    setUserShgDistrict('');
+    setUserShgBlock('');
+    setUserShgPanchayat('');
+    setUserShgVillage('');
+    setEditUserModal({
+      open: true,
+      user,
+      fullName: user.fullName,
+      role: user.role,
+      assignedGroupIds: initialGroups,
+      isActive: user.isActive,
+      saving: false,
+    });
+  };
+
+  const handleSaveEditUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUserModal.user) return;
+    if (!editUserModal.fullName.trim()) {
+      showNotification('error', 'Full name is required.');
+      return;
+    }
+
+    const isSingleRole = editUserModal.role === 'shg' || editUserModal.role === 'operator';
+    const isDoRole = editUserModal.role === 'do';
+    const uniqueGroups = Array.from(new Set(editUserModal.assignedGroupIds.filter(Boolean)));
+
+    if (isSingleRole && uniqueGroups.length !== 1) {
+      showNotification(
+        'error',
+        `SHG / Operator role requires exactly 1 assigned SHG (currently ${uniqueGroups.length} selected).`
+      );
+      return;
+    }
+
+    if (isDoRole && uniqueGroups.length === 0) {
+      showNotification('error', 'Development Officer (DO) requires at least 1 assigned SHG.');
+      return;
+    }
+
+    setEditUserModal((prev) => ({ ...prev, saving: true }));
+    try {
+      const assignedForPayload = isSingleRole || isDoRole ? uniqueGroups : [];
+      const groupIdForPayload = isSingleRole
+        ? uniqueGroups[0]
+        : isDoRole && uniqueGroups.length === 1
+          ? uniqueGroups[0]
+          : null;
+
+      await api.updateUser(editUserModal.user.id, {
+        fullName: editUserModal.fullName.trim(),
+        role: editUserModal.role,
+        groupId: groupIdForPayload,
+        assignedGroupIds: assignedForPayload,
+        isActive: editUserModal.isActive,
+      });
+
+      showNotification('success', `User "@${editUserModal.user.username}" updated successfully.`);
+      setEditUserModal((prev) => ({ ...prev, open: false, user: null, saving: false }));
+      loadData();
+    } catch (err: any) {
+      showNotification('error', err.message || 'Failed to update user.');
+      setEditUserModal((prev) => ({ ...prev, saving: false }));
+    }
+  };
+
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resetPasswordModal.user || !resetPasswordModal.newPass) return;
@@ -676,7 +838,105 @@ export const MasterPage: React.FC = () => {
   const currentLocPanchayat = locFormState.panchayatMode === 'new' ? locFormState.panchayatNew : locFormState.panchayatSelect;
   const currentLocVillage = locFormState.villageMode === 'new' ? locFormState.villageNew : locFormState.villageSelect;
 
-  // Available options derived from masterLocations
+  // Unified Cascading Geographic Hierarchy Helpers (active masterLocations + API villageHierarchy)
+  const activeMasterLocations = useMemo(
+    () => masterLocations.filter((l) => l.isActive !== false),
+    [masterLocations],
+  );
+
+  const cascadeStates = useMemo(() => {
+    const set = new Set<string>();
+    activeMasterLocations.forEach((l) => l.state && set.add(l.state));
+    locations?.states?.forEach((s) => s && set.add(s));
+    return Array.from(set).sort();
+  }, [activeMasterLocations, locations]);
+
+  const getCascadeDistricts = (state: string) => {
+    if (!state) return [];
+    const set = new Set<string>();
+    const stLower = state.toLowerCase();
+    activeMasterLocations
+      .filter((l) => l.state.toLowerCase() === stLower)
+      .forEach((l) => l.district && set.add(l.district));
+    const tree = locations?.villageHierarchy?.[state] || locations?.hierarchy?.[state];
+    if (tree) Object.keys(tree).forEach((d) => d && set.add(d));
+    return Array.from(set).sort();
+  };
+
+  const getCascadeBlocks = (state: string, district: string) => {
+    if (!state || !district) return [];
+    const set = new Set<string>();
+    const stLower = state.toLowerCase();
+    const dstLower = district.toLowerCase();
+    activeMasterLocations
+      .filter((l) => l.state.toLowerCase() === stLower && l.district.toLowerCase() === dstLower)
+      .forEach((l) => l.block && set.add(l.block));
+    const tree = locations?.villageHierarchy?.[state]?.[district] || locations?.hierarchy?.[state]?.[district];
+    if (tree) Object.keys(tree).forEach((b) => b && set.add(b));
+    return Array.from(set).sort();
+  };
+
+  const getCascadePanchayats = (state: string, district: string, block: string) => {
+    if (!state || !district || !block) return [];
+    const set = new Set<string>();
+    const stLower = state.toLowerCase();
+    const dstLower = district.toLowerCase();
+    const blkLower = block.toLowerCase();
+    activeMasterLocations
+      .filter(
+        (l) =>
+          l.state.toLowerCase() === stLower &&
+          l.district.toLowerCase() === dstLower &&
+          l.block.toLowerCase() === blkLower,
+      )
+      .forEach((l) => l.panchayat && set.add(l.panchayat));
+    const panTree = locations?.villageHierarchy?.[state]?.[district]?.[block];
+    if (panTree) Object.keys(panTree).forEach((p) => p && set.add(p));
+    const legacyList = locations?.hierarchy?.[state]?.[district]?.[block];
+    if (legacyList) legacyList.forEach((p) => p && set.add(p));
+    return Array.from(set).sort();
+  };
+
+  const getCascadeVillages = (state: string, district: string, block: string, panchayat: string) => {
+    if (!state || !district || !block || !panchayat) return [];
+    const set = new Set<string>();
+    const stLower = state.toLowerCase();
+    const dstLower = district.toLowerCase();
+    const blkLower = block.toLowerCase();
+    const panLower = panchayat.toLowerCase();
+    activeMasterLocations
+      .filter(
+        (l) =>
+          l.state.toLowerCase() === stLower &&
+          l.district.toLowerCase() === dstLower &&
+          l.block.toLowerCase() === blkLower &&
+          l.panchayat.toLowerCase() === panLower,
+      )
+      .forEach((l) => l.village && set.add(l.village));
+    const apiVillages = locations?.villageHierarchy?.[state]?.[district]?.[block]?.[panchayat];
+    if (apiVillages) apiVillages.forEach((v) => v && set.add(v));
+    return Array.from(set).sort();
+  };
+
+  const shgDistrictOptions = getCascadeDistricts(shgForm.state);
+  const shgBlockOptions = getCascadeBlocks(shgForm.state, shgForm.district);
+  const shgPanchayatOptions = getCascadePanchayats(shgForm.state, shgForm.district, shgForm.block);
+  const shgVillageOptions = getCascadeVillages(shgForm.state, shgForm.district, shgForm.block, shgForm.panchayat);
+
+  const derivedShgMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
+  const shgCycleWeekPreview = calculateCycleWeekFromStartDate(shgForm.startDate);
+
+  const editShgDistrictOptions = getCascadeDistricts(editShgModal.state);
+  const editShgBlockOptions = getCascadeBlocks(editShgModal.state, editShgModal.district);
+  const editShgPanchayatOptions = getCascadePanchayats(editShgModal.state, editShgModal.district, editShgModal.block);
+  const editShgVillageOptions = getCascadeVillages(
+    editShgModal.state,
+    editShgModal.district,
+    editShgModal.block,
+    editShgModal.panchayat,
+  );
+
+  // Available options derived from masterLocations (including inactive master records for admin builder)
   const availableLocStates = useMemo(() => {
     return Array.from(new Set(masterLocations.map((l) => l.state).filter(Boolean))).sort();
   }, [masterLocations]);
@@ -745,39 +1005,58 @@ export const MasterPage: React.FC = () => {
     ).sort();
   }, [masterLocations, currentLocState, currentLocDistrict, currentLocBlock, currentLocPanchayat, locFormState.panchayatMode]);
 
-  // User Module Cascading SHG Filter Options
+  // User Module Cascading SHG Filter Options (strictly scoped to selected parent)
   const userShgStates = useMemo(() => {
     return Array.from(new Set(shgs.map((g) => g.state).filter(Boolean))).sort();
   }, [shgs]);
 
   const userShgDistricts = useMemo(() => {
-    let list = shgs;
-    if (userShgState) list = list.filter((g) => g.state === userShgState);
-    return Array.from(new Set(list.map((g) => g.district).filter(Boolean))).sort();
+    if (!userShgState) return [];
+    return Array.from(
+      new Set(shgs.filter((g) => g.state === userShgState).map((g) => g.district).filter(Boolean)),
+    ).sort();
   }, [shgs, userShgState]);
 
   const userShgBlocks = useMemo(() => {
-    let list = shgs;
-    if (userShgState) list = list.filter((g) => g.state === userShgState);
-    if (userShgDistrict) list = list.filter((g) => g.district === userShgDistrict);
-    return Array.from(new Set(list.map((g) => g.block).filter(Boolean))).sort();
+    if (!userShgState || !userShgDistrict) return [];
+    return Array.from(
+      new Set(
+        shgs
+          .filter((g) => g.state === userShgState && g.district === userShgDistrict)
+          .map((g) => g.block)
+          .filter(Boolean),
+      ),
+    ).sort();
   }, [shgs, userShgState, userShgDistrict]);
 
   const userShgPanchayats = useMemo(() => {
-    let list = shgs;
-    if (userShgState) list = list.filter((g) => g.state === userShgState);
-    if (userShgDistrict) list = list.filter((g) => g.district === userShgDistrict);
-    if (userShgBlock) list = list.filter((g) => g.block === userShgBlock);
-    return Array.from(new Set(list.map((g) => g.panchayat).filter(Boolean))).sort();
+    if (!userShgState || !userShgDistrict || !userShgBlock) return [];
+    return Array.from(
+      new Set(
+        shgs
+          .filter((g) => g.state === userShgState && g.district === userShgDistrict && g.block === userShgBlock)
+          .map((g) => g.panchayat)
+          .filter(Boolean),
+      ),
+    ).sort();
   }, [shgs, userShgState, userShgDistrict, userShgBlock]);
 
   const userShgVillages = useMemo(() => {
-    let list = shgs;
-    if (userShgState) list = list.filter((g) => g.state === userShgState);
-    if (userShgDistrict) list = list.filter((g) => g.district === userShgDistrict);
-    if (userShgBlock) list = list.filter((g) => g.block === userShgBlock);
-    if (userShgPanchayat) list = list.filter((g) => g.panchayat === userShgPanchayat);
-    return Array.from(new Set(list.map((g) => g.village).filter(Boolean) as string[])).sort();
+    if (!userShgState || !userShgDistrict || !userShgBlock || !userShgPanchayat) return [];
+    return Array.from(
+      new Set(
+        shgs
+          .filter(
+            (g) =>
+              g.state === userShgState &&
+              g.district === userShgDistrict &&
+              g.block === userShgBlock &&
+              g.panchayat === userShgPanchayat,
+          )
+          .map((g) => g.village)
+          .filter(Boolean) as string[],
+      ),
+    ).sort();
   }, [shgs, userShgState, userShgDistrict, userShgBlock, userShgPanchayat]);
 
   // SHGs matching current cascading dropdown selection
@@ -1190,11 +1469,12 @@ export const MasterPage: React.FC = () => {
     setEditShgModal({
       open: true,
       group: g,
-      state: g.state || 'Bihar',
-      district: g.district || 'Patna',
+      state: g.state || '',
+      district: g.district || '',
       block: g.block || '',
       panchayat: g.panchayat || '',
       village: g.village || '',
+      tola: g.tola || '',
       address: g.address || '',
     });
   };
@@ -1202,6 +1482,16 @@ export const MasterPage: React.FC = () => {
   const handleSaveShgLocation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editShgModal.group) return;
+    if (
+      !editShgModal.state.trim() ||
+      !editShgModal.district.trim() ||
+      !editShgModal.block.trim() ||
+      !editShgModal.panchayat.trim() ||
+      !editShgModal.village.trim()
+    ) {
+      showNotification('error', 'State, District, Block, Gram Panchayat, and Village are required.');
+      return;
+    }
     try {
       setSavingShgLocation(true);
       await api.updateGroup(editShgModal.group.id, {
@@ -1209,11 +1499,12 @@ export const MasterPage: React.FC = () => {
         district: editShgModal.district.trim(),
         block: editShgModal.block.trim(),
         panchayat: editShgModal.panchayat.trim(),
-        village: editShgModal.village.trim() || editShgModal.panchayat.trim(),
+        village: editShgModal.village.trim(),
+        tola: editShgModal.tola.trim() || null,
         address: editShgModal.address.trim() || undefined,
       });
       showNotification('success', `Location for SHG "${editShgModal.group.name}" updated successfully.`);
-      setEditShgModal({ open: false, group: null, state: '', district: '', block: '', panchayat: '', village: '', address: '' });
+      setEditShgModal({ open: false, group: null, state: '', district: '', block: '', panchayat: '', village: '', tola: '', address: '' });
       loadData();
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to update SHG location.');
@@ -1222,12 +1513,47 @@ export const MasterPage: React.FC = () => {
     }
   };
 
+  // Cascading Filter Options for Locations Master Tab
+  const locFilterStates = useMemo(
+    () => Array.from(new Set(masterLocations.map((l) => l.state).filter(Boolean))).sort(),
+    [masterLocations],
+  );
+  const locFilterDistricts = useMemo(() => {
+    if (!locFilterState) return [];
+    return Array.from(
+      new Set(masterLocations.filter((l) => l.state === locFilterState).map((l) => l.district).filter(Boolean)),
+    ).sort();
+  }, [masterLocations, locFilterState]);
+  const locFilterBlocks = useMemo(() => {
+    if (!locFilterState || !locFilterDistrict) return [];
+    return Array.from(
+      new Set(
+        masterLocations
+          .filter((l) => l.state === locFilterState && l.district === locFilterDistrict)
+          .map((l) => l.block)
+          .filter(Boolean),
+      ),
+    ).sort();
+  }, [masterLocations, locFilterState, locFilterDistrict]);
+  const locFilterPanchayats = useMemo(() => {
+    if (!locFilterState || !locFilterDistrict || !locFilterBlock) return [];
+    return Array.from(
+      new Set(
+        masterLocations
+          .filter((l) => l.state === locFilterState && l.district === locFilterDistrict && l.block === locFilterBlock)
+          .map((l) => l.panchayat)
+          .filter(Boolean),
+      ),
+    ).sort();
+  }, [masterLocations, locFilterState, locFilterDistrict, locFilterBlock]);
+
   // Filtered master locations
   const filteredMasterLocations = useMemo(() => {
     return masterLocations.filter((loc) => {
       if (locFilterState && loc.state !== locFilterState) return false;
       if (locFilterDistrict && loc.district !== locFilterDistrict) return false;
       if (locFilterBlock && loc.block !== locFilterBlock) return false;
+      if (locFilterPanchayat && loc.panchayat !== locFilterPanchayat) return false;
       if (locationSearch.trim()) {
         const q = locationSearch.toLowerCase();
         const matchState = loc.state.toLowerCase().includes(q);
@@ -1242,7 +1568,7 @@ export const MasterPage: React.FC = () => {
       }
       return true;
     });
-  }, [masterLocations, locFilterState, locFilterDistrict, locFilterBlock, locationSearch]);
+  }, [masterLocations, locFilterState, locFilterDistrict, locFilterBlock, locFilterPanchayat, locationSearch]);
 
   const uniqueStatesCount = useMemo(() => new Set(masterLocations.map((l) => l.state)).size, [masterLocations]);
   const uniqueDistrictsCount = useMemo(() => new Set(masterLocations.map((l) => `${l.state}-${l.district}`)).size, [masterLocations]);
@@ -1381,9 +1707,9 @@ export const MasterPage: React.FC = () => {
                 </p>
               </div>
 
-              {/* Group Core Info */}
+              {/* 1. SHG Identity */}
               <div className="space-y-4">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">1. Basic Details</h3>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">1. SHG Identity</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -1411,20 +1737,329 @@ export const MasterPage: React.FC = () => {
                     />
                   </div>
                 </div>
+              </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* 2. Geographic Hierarchy & Location */}
+              <div className="space-y-4 pt-4 border-t border-slate-800/80">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Weekly Meeting Day</label>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
+                      2. Geographic Hierarchy &amp; Location
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Select State ➔ District ➔ Block ➔ Panchayat ➔ Village sequentially, then enter Tola
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('locations');
+                      openAddLocationModal();
+                    }}
+                    className="self-start sm:self-auto text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-lg transition cursor-pointer"
+                  >
+                    + Add Village in Master
+                  </button>
+                </div>
+
+                {/* Live Hierarchy Breadcrumb */}
+                <div className="px-3 py-2 rounded-xl bg-slate-950/60 border border-slate-800/80 text-[11px] flex items-center gap-1.5 flex-wrap">
+                  <MapPin className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span className={shgForm.state ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                    {shgForm.state || 'State'}
+                  </span>
+                  <span className="text-slate-600">➔</span>
+                  <span className={shgForm.district ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                    {shgForm.district || 'District'}
+                  </span>
+                  <span className="text-slate-600">➔</span>
+                  <span className={shgForm.block ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                    {shgForm.block || 'Block'}
+                  </span>
+                  <span className="text-slate-600">➔</span>
+                  <span className={shgForm.panchayat ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                    {shgForm.panchayat || 'Panchayat'}
+                  </span>
+                  <span className="text-slate-600">➔</span>
+                  <span className={shgForm.village ? 'text-emerald-400 font-semibold' : 'text-slate-500 italic'}>
+                    {shgForm.village || 'Village'}
+                  </span>
+                  {shgForm.tola.trim() && (
+                    <>
+                      <span className="text-slate-600">➔</span>
+                      <span className="text-amber-300 font-semibold">{shgForm.tola.trim()}</span>
+                    </>
+                  )}
+                </div>
+
+                {/* Row 1: State, District, Block */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      State <span className="text-rose-400">*</span>
+                    </label>
                     <select
-                      value={shgForm.meetingDay}
-                      onChange={(e) => setShgForm({ ...shgForm, meetingDay: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 transition"
+                      required
+                      value={shgForm.state}
+                      onChange={(e) =>
+                        setShgForm({
+                          ...shgForm,
+                          state: e.target.value,
+                          district: '',
+                          block: '',
+                          panchayat: '',
+                          village: '',
+                          tola: '',
+                        })
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer"
                     >
-                      {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d) => (
-                        <option key={d} value={d} className="bg-slate-900">{d}</option>
+                      <option value="">-- Select State --</option>
+                      {cascadeStates.map((st) => (
+                        <option key={st} value={st} className="bg-slate-900">
+                          {st}
+                        </option>
                       ))}
                     </select>
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      District <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      required
+                      disabled={!shgForm.state}
+                      value={shgForm.district}
+                      onChange={(e) =>
+                        setShgForm({
+                          ...shgForm,
+                          district: e.target.value,
+                          block: '',
+                          panchayat: '',
+                          village: '',
+                          tola: '',
+                        })
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <option value="">
+                        {!shgForm.state
+                          ? 'Select State first'
+                          : shgDistrictOptions.length === 0
+                          ? 'No districts found'
+                          : '-- Select District --'}
+                      </option>
+                      {shgDistrictOptions.map((dst) => (
+                        <option key={dst} value={dst} className="bg-slate-900">
+                          {dst}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Block <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      required
+                      disabled={!shgForm.district}
+                      value={shgForm.block}
+                      onChange={(e) =>
+                        setShgForm({
+                          ...shgForm,
+                          block: e.target.value,
+                          panchayat: '',
+                          village: '',
+                          tola: '',
+                        })
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <option value="">
+                        {!shgForm.district
+                          ? 'Select District first'
+                          : shgBlockOptions.length === 0
+                          ? 'No blocks found'
+                          : '-- Select Block --'}
+                      </option>
+                      {shgBlockOptions.map((blk) => (
+                        <option key={blk} value={blk} className="bg-slate-900">
+                          {blk}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Row 2: Gram Panchayat, Village, Tola */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Gram Panchayat <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      required
+                      disabled={!shgForm.block}
+                      value={shgForm.panchayat}
+                      onChange={(e) =>
+                        setShgForm({
+                          ...shgForm,
+                          panchayat: e.target.value,
+                          village: '',
+                          tola: '',
+                        })
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <option value="">
+                        {!shgForm.block
+                          ? 'Select Block first'
+                          : shgPanchayatOptions.length === 0
+                          ? 'No panchayats found'
+                          : '-- Select Panchayat --'}
+                      </option>
+                      {shgPanchayatOptions.map((pan) => (
+                        <option key={pan} value={pan} className="bg-slate-900">
+                          {pan}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Village <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      required
+                      disabled={!shgForm.panchayat}
+                      value={shgForm.village}
+                      onChange={(e) =>
+                        setShgForm({
+                          ...shgForm,
+                          village: e.target.value,
+                          tola: '',
+                        })
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <option value="">
+                        {!shgForm.panchayat
+                          ? 'Select Panchayat first'
+                          : shgVillageOptions.length === 0
+                          ? 'No villages in master'
+                          : '-- Select Village --'}
+                      </option>
+                      {shgVillageOptions.map((v) => (
+                        <option key={v} value={v} className="bg-slate-900">
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Tola / Hamlet
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!shgForm.village}
+                      placeholder={shgForm.village ? 'e.g. Purab Tola, Ward 2' : 'Select Village first'}
+                      value={shgForm.tola}
+                      onChange={(e) => setShgForm({ ...shgForm, tola: e.target.value })}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-indigo-500 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                </div>
+
+                {/* Row 3: Ward No. / Address */}
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Address / Ward No. (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!shgForm.village}
+                    placeholder={shgForm.village ? 'e.g. Ward No. 10, Near Community Center' : 'Select Village first'}
+                    value={shgForm.address}
+                    onChange={(e) => setShgForm({ ...shgForm, address: e.target.value })}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-indigo-500 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                  />
+                </div>
+              </div>
+
+              {/* 3. Cycle, Meeting Schedule & Savings Rules */}
+              <div className="space-y-4 pt-4 border-t border-slate-800/80">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
+                    3. Cycle, Schedule &amp; Savings Configuration
+                  </h3>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-semibold">
+                      Meeting Day: {derivedShgMeetingDay}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                      {shgCycleWeekPreview.isPreCycle
+                        ? `Pre-Cycle (Wk 1 starts ${shgCycleWeekPreview.week1Monday})`
+                        : shgCycleWeekPreview.weekNumber !== null
+                        ? `Current Week: Week ${shgCycleWeekPreview.weekNumber}`
+                        : 'Week —'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Current Cycle No. <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min="1"
+                      max="50"
+                      value={shgForm.cycleNo}
+                      onChange={(e) => setShgForm({ ...shgForm, cycleNo: Number(e.target.value) })}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Cycle Start Date <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={shgForm.startDate}
+                      onChange={(e) => {
+                        const nextDate = e.target.value;
+                        setShgForm({
+                          ...shgForm,
+                          startDate: nextDate,
+                          meetingDay: getWeekdayNameFromYMD(nextDate),
+                        });
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Meeting Day (Auto)
+                    </label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={derivedShgMeetingDay}
+                      title="Derived automatically from Cycle Start Date"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/60 text-emerald-300 font-semibold text-xs focus:outline-none cursor-default"
+                    />
+                  </div>
+
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">Stamp Value (₹)</label>
                     <input
@@ -1433,136 +2068,25 @@ export const MasterPage: React.FC = () => {
                       step="10"
                       value={shgForm.stampValue}
                       onChange={(e) => setShgForm({ ...shgForm, stampValue: Number(e.target.value) })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
                     />
                   </div>
+
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Max Loan Cap (₹)</label>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Max Stamps / Member</label>
                     <input
                       type="number"
-                      min="5000"
-                      step="5000"
-                      value={shgForm.maxLoanAmount}
-                      onChange={(e) => setShgForm({ ...shgForm, maxLoanAmount: Number(e.target.value) })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 transition"
+                      min="1"
+                      max="50"
+                      value={shgForm.maxStampsPerMember}
+                      onChange={(e) => setShgForm({ ...shgForm, maxStampsPerMember: Number(e.target.value) })}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
                     />
                   </div>
                 </div>
               </div>
 
-              {/* Geographic Hierarchy */}
-              <div className="space-y-4 pt-2 border-t border-slate-800/80">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">2. Geographic Hierarchy</h3>
-                  <span className="text-[11px] text-slate-400">Cascading administrative hierarchy</span>
-                </div>
-
-                {/* Datalists for quick location selection */}
-                <datalist id="shg-states">
-                  {locations?.states?.map((s) => (
-                    <option key={s} value={s} />
-                  ))}
-                </datalist>
-                <datalist id="shg-districts">
-                  {locations?.districts?.map((d) => (
-                    <option key={d} value={d} />
-                  ))}
-                </datalist>
-                <datalist id="shg-blocks">
-                  {locations?.blocks?.map((b) => (
-                    <option key={b} value={b} />
-                  ))}
-                </datalist>
-                <datalist id="shg-panchayats">
-                  {locations?.panchayats?.map((p) => (
-                    <option key={p} value={p} />
-                  ))}
-                </datalist>
-
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      State <span className="text-rose-400">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      list="shg-states"
-                      placeholder="e.g. Bihar"
-                      value={shgForm.state}
-                      onChange={(e) => setShgForm({ ...shgForm, state: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      District <span className="text-rose-400">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      list="shg-districts"
-                      placeholder="e.g. Patna"
-                      value={shgForm.district}
-                      onChange={(e) => setShgForm({ ...shgForm, district: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Block <span className="text-rose-400">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      list="shg-blocks"
-                      placeholder="e.g. Phulwari Sharif / Danapur"
-                      value={shgForm.block}
-                      onChange={(e) => setShgForm({ ...shgForm, block: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Panchayat <span className="text-rose-400">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      list="shg-panchayats"
-                      placeholder="e.g. Rampur / Saguna"
-                      value={shgForm.panchayat}
-                      onChange={(e) => setShgForm({ ...shgForm, panchayat: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Village / Hamlet</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. Saguna More, Ward 2"
-                      value={shgForm.village}
-                      onChange={(e) => setShgForm({ ...shgForm, village: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Full Address Line</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. Near Community Center, Ward No. 2"
-                      value={shgForm.address}
-                      onChange={(e) => setShgForm({ ...shgForm, address: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Optional Operator Credentials */}
+              {/* 4. Optional Operator Credentials */}
               <div className="space-y-4 pt-2 border-t border-slate-800/80 bg-slate-950/40 p-4 rounded-xl border border-slate-800">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <label className="flex items-center gap-2.5 cursor-pointer select-none">
@@ -1574,7 +2098,7 @@ export const MasterPage: React.FC = () => {
                     />
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                       <KeyRound className="w-4 h-4 text-indigo-400" />
-                      3. Provision Field Operator Account Now (Optional)
+                      4. Provision Field Operator Account Now (Optional)
                     </span>
                   </label>
                   <span className="text-[11px] text-slate-400">
@@ -1679,7 +2203,7 @@ export const MasterPage: React.FC = () => {
                     <div>
                       <p className="font-semibold text-slate-200">{g.name}</p>
                       <p className="text-slate-400 text-[11px]">
-                        {g.village ? `${g.village}, ` : ''}{g.panchayat || ''}, {g.block || ''}, {g.district}
+                        {g.tola ? `${g.tola}, ` : ''}{g.village ? `${g.village}, ` : ''}{g.panchayat || ''}, {g.block || ''}, {g.district}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -2295,6 +2819,14 @@ export const MasterPage: React.FC = () => {
 
                         <td className="p-3.5 text-right">
                           <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              onClick={() => openEditUserModal(u)}
+                              title="Edit User Role & SHGs"
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-emerald-600/30 text-emerald-400 transition cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+
                             {u.isLocked ? (
                               <button
                                 onClick={() => handleToggleLock(u)}
@@ -2400,7 +2932,7 @@ export const MasterPage: React.FC = () => {
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-slate-400">Villages / Hamlets</span>
+                  <span className="text-xs text-slate-400">Villages</span>
                   <MapPin className="w-4 h-4 text-purple-400" />
                 </div>
                 <div className="text-2xl font-bold text-purple-400 mt-1.5 font-mono">{masterLocations.length}</div>
@@ -2409,8 +2941,8 @@ export const MasterPage: React.FC = () => {
             </div>
 
             {/* Filter and Search Bar */}
-            <div className="flex flex-col md:flex-row gap-3 pt-2">
-              <div className="relative flex-1">
+            <div className="flex flex-col md:flex-row gap-3 pt-2 flex-wrap">
+              <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
@@ -2424,11 +2956,16 @@ export const MasterPage: React.FC = () => {
               {/* State Filter */}
               <select
                 value={locFilterState}
-                onChange={(e) => setLocFilterState(e.target.value)}
-                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                onChange={(e) => {
+                  setLocFilterState(e.target.value);
+                  setLocFilterDistrict('');
+                  setLocFilterBlock('');
+                  setLocFilterPanchayat('');
+                }}
+                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
               >
                 <option value="">All States</option>
-                {[...new Set(masterLocations.map((l) => l.state))].sort().map((st) => (
+                {locFilterStates.map((st) => (
                   <option key={st} value={st}>{st}</option>
                 ))}
               </select>
@@ -2436,11 +2973,16 @@ export const MasterPage: React.FC = () => {
               {/* District Filter */}
               <select
                 value={locFilterDistrict}
-                onChange={(e) => setLocFilterDistrict(e.target.value)}
-                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                disabled={!locFilterState}
+                onChange={(e) => {
+                  setLocFilterDistrict(e.target.value);
+                  setLocFilterBlock('');
+                  setLocFilterPanchayat('');
+                }}
+                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                <option value="">All Districts</option>
-                {[...new Set(masterLocations.map((l) => l.district))].sort().map((dst) => (
+                <option value="">{locFilterState ? 'All Districts' : 'Select State first'}</option>
+                {locFilterDistricts.map((dst) => (
                   <option key={dst} value={dst}>{dst}</option>
                 ))}
               </select>
@@ -2448,24 +2990,42 @@ export const MasterPage: React.FC = () => {
               {/* Block Filter */}
               <select
                 value={locFilterBlock}
-                onChange={(e) => setLocFilterBlock(e.target.value)}
-                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                disabled={!locFilterDistrict}
+                onChange={(e) => {
+                  setLocFilterBlock(e.target.value);
+                  setLocFilterPanchayat('');
+                }}
+                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                <option value="">All Blocks</option>
-                {[...new Set(masterLocations.map((l) => l.block))].sort().map((blk) => (
+                <option value="">{locFilterDistrict ? 'All Blocks' : 'Select District first'}</option>
+                {locFilterBlocks.map((blk) => (
                   <option key={blk} value={blk}>{blk}</option>
                 ))}
               </select>
 
-              {(locationSearch || locFilterState || locFilterDistrict || locFilterBlock) && (
+              {/* Panchayat Filter */}
+              <select
+                value={locFilterPanchayat}
+                disabled={!locFilterBlock}
+                onChange={(e) => setLocFilterPanchayat(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <option value="">{locFilterBlock ? 'All Panchayats' : 'Select Block first'}</option>
+                {locFilterPanchayats.map((pan) => (
+                  <option key={pan} value={pan}>{pan}</option>
+                ))}
+              </select>
+
+              {(locationSearch || locFilterState || locFilterDistrict || locFilterBlock || locFilterPanchayat) && (
                 <button
                   onClick={() => {
                     setLocationSearch('');
                     setLocFilterState('');
                     setLocFilterDistrict('');
                     setLocFilterBlock('');
+                    setLocFilterPanchayat('');
                   }}
-                  className="px-3 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700 transition"
+                  className="px-3 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700 transition cursor-pointer"
                 >
                   Clear Filters
                 </button>
@@ -2480,7 +3040,7 @@ export const MasterPage: React.FC = () => {
                     <th className="p-3.5 font-semibold">State / District</th>
                     <th className="p-3.5 font-semibold">Block / Sub-District</th>
                     <th className="p-3.5 font-semibold">Gram Panchayat</th>
-                    <th className="p-3.5 font-semibold">Village / Hamlet</th>
+                    <th className="p-3.5 font-semibold">Village</th>
                     <th className="p-3.5 font-semibold">Postal Code</th>
                     <th className="p-3.5 font-semibold text-center">Active SHGs</th>
                     <th className="p-3.5 font-semibold text-center">Status</th>
@@ -2695,6 +3255,7 @@ export const MasterPage: React.FC = () => {
                     </label>
                     <button
                       type="button"
+                      disabled={!currentLocState.trim()}
                       onClick={() => {
                         const nextMode = locFormState.districtMode === 'select' ? 'new' : 'select';
                         if (nextMode === 'new') {
@@ -2704,7 +3265,7 @@ export const MasterPage: React.FC = () => {
                           handleLocDistrictChange(fallbackDist);
                         }
                       }}
-                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       {locFormState.districtMode === 'select' ? '+ Create New District' : '← Select Existing'}
                     </button>
@@ -2712,9 +3273,10 @@ export const MasterPage: React.FC = () => {
 
                   {locFormState.districtMode === 'select' && availableLocDistricts.length > 0 ? (
                     <select
+                      disabled={!currentLocState.trim()}
                       value={locFormState.districtSelect}
                       onChange={(e) => handleLocDistrictChange(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <option value="">-- Choose District in {currentLocState || 'State'} --</option>
                       {availableLocDistricts.map((dst) => (
@@ -2726,10 +3288,11 @@ export const MasterPage: React.FC = () => {
                     <input
                       type="text"
                       required
-                      placeholder="Enter district name (e.g. Patna)"
+                      disabled={!currentLocState.trim()}
+                      placeholder={currentLocState.trim() ? 'Enter district name (e.g. Patna)' : 'Select or enter State first'}
                       value={locFormState.districtNew}
                       onChange={(e) => setLocFormState({ ...locFormState, districtNew: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400 disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   )}
                 </div>
@@ -2746,6 +3309,7 @@ export const MasterPage: React.FC = () => {
                     </label>
                     <button
                       type="button"
+                      disabled={!currentLocDistrict.trim()}
                       onClick={() => {
                         const nextMode = locFormState.blockMode === 'select' ? 'new' : 'select';
                         if (nextMode === 'new') {
@@ -2755,7 +3319,7 @@ export const MasterPage: React.FC = () => {
                           handleLocBlockChange(fallbackBlk);
                         }
                       }}
-                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       {locFormState.blockMode === 'select' ? '+ Create New Block' : '← Select Existing'}
                     </button>
@@ -2763,9 +3327,10 @@ export const MasterPage: React.FC = () => {
 
                   {locFormState.blockMode === 'select' && availableLocBlocks.length > 0 ? (
                     <select
+                      disabled={!currentLocDistrict.trim()}
                       value={locFormState.blockSelect}
                       onChange={(e) => handleLocBlockChange(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <option value="">-- Choose Block in {currentLocDistrict || 'District'} --</option>
                       {availableLocBlocks.map((blk) => (
@@ -2777,10 +3342,11 @@ export const MasterPage: React.FC = () => {
                     <input
                       type="text"
                       required
-                      placeholder="Enter block name (e.g. Phulwari Sharif)"
+                      disabled={!currentLocDistrict.trim()}
+                      placeholder={currentLocDistrict.trim() ? 'Enter block name (e.g. Phulwari Sharif)' : 'Select or enter District first'}
                       value={locFormState.blockNew}
                       onChange={(e) => setLocFormState({ ...locFormState, blockNew: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400 disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   )}
                 </div>
@@ -2794,6 +3360,7 @@ export const MasterPage: React.FC = () => {
                     </label>
                     <button
                       type="button"
+                      disabled={!currentLocBlock.trim()}
                       onClick={() => {
                         const nextMode = locFormState.panchayatMode === 'select' ? 'new' : 'select';
                         if (nextMode === 'new') {
@@ -2803,7 +3370,7 @@ export const MasterPage: React.FC = () => {
                           handleLocPanchayatChange(fallbackPan);
                         }
                       }}
-                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                      className="text-[10px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       {locFormState.panchayatMode === 'select' ? '+ Create New Panchayat' : '← Select Existing'}
                     </button>
@@ -2811,9 +3378,10 @@ export const MasterPage: React.FC = () => {
 
                   {locFormState.panchayatMode === 'select' && availableLocPanchayats.length > 0 ? (
                     <select
+                      disabled={!currentLocBlock.trim()}
                       value={locFormState.panchayatSelect}
                       onChange={(e) => handleLocPanchayatChange(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <option value="">-- Choose Panchayat in {currentLocBlock || 'Block'} --</option>
                       {availableLocPanchayats.map((pan) => (
@@ -2825,10 +3393,11 @@ export const MasterPage: React.FC = () => {
                     <input
                       type="text"
                       required
-                      placeholder="Enter Gram Panchayat (e.g. Rampur)"
+                      disabled={!currentLocBlock.trim()}
+                      placeholder={currentLocBlock.trim() ? 'Enter Gram Panchayat (e.g. Rampur)' : 'Select or enter Block first'}
                       value={locFormState.panchayatNew}
                       onChange={(e) => setLocFormState({ ...locFormState, panchayatNew: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-indigo-500/50 text-slate-200 text-xs focus:outline-none focus:border-indigo-400 disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   )}
                 </div>
@@ -2836,16 +3405,17 @@ export const MasterPage: React.FC = () => {
 
               {/* Step 5 & Step 6: Village and Pincode */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* 5. VILLAGE / HAMLET */}
+                {/* 5. VILLAGE */}
                 <div className="p-3 rounded-xl bg-slate-950/40 border border-slate-800/80 space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="text-slate-200 font-medium flex items-center gap-1.5">
                       <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-[10px] flex items-center justify-center">5</span>
-                      Village / Hamlet *
+                      Village *
                     </label>
                     {availableLocVillages.length > 0 && (
                       <button
                         type="button"
+                        disabled={!currentLocPanchayat.trim()}
                         onClick={() => {
                           const nextMode = locFormState.villageMode === 'select' ? 'new' : 'select';
                           setLocFormState({
@@ -2854,7 +3424,7 @@ export const MasterPage: React.FC = () => {
                             villageSelect: nextMode === 'select' ? (availableLocVillages[0] || '') : '',
                           });
                         }}
-                        className="text-[10px] text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
+                        className="text-[10px] text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         {locFormState.villageMode === 'select' ? '+ Type New Village' : '← Select Existing'}
                       </button>
@@ -2863,6 +3433,7 @@ export const MasterPage: React.FC = () => {
 
                   {locFormState.villageMode === 'select' && availableLocVillages.length > 0 ? (
                     <select
+                      disabled={!currentLocPanchayat.trim()}
                       value={locFormState.villageSelect}
                       onChange={(e) => {
                         if (e.target.value === '__NEW__') {
@@ -2871,7 +3442,7 @@ export const MasterPage: React.FC = () => {
                           setLocFormState({ ...locFormState, villageSelect: e.target.value });
                         }
                       }}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 font-medium disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <option value="">-- Choose Existing Village in {currentLocPanchayat || 'Panchayat'} --</option>
                       {availableLocVillages.map((v) => (
@@ -2883,10 +3454,11 @@ export const MasterPage: React.FC = () => {
                     <input
                       type="text"
                       required
-                      placeholder="e.g. Rampur / Korji"
+                      disabled={!currentLocPanchayat.trim()}
+                      placeholder={currentLocPanchayat.trim() ? 'e.g. Rampur / Korji' : 'Select or enter Panchayat first'}
                       value={locFormState.villageNew}
                       onChange={(e) => setLocFormState({ ...locFormState, villageNew: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-emerald-500/50 text-slate-200 text-xs focus:outline-none focus:border-emerald-400"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-emerald-500/50 text-slate-200 text-xs focus:outline-none focus:border-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   )}
                   <p className="text-[10px] text-slate-400">
@@ -2976,79 +3548,162 @@ export const MasterPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveShgLocation} className="space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">State *</label>
-                  <input
-                    type="text"
+                  <select
                     required
-                    list="shg-states"
                     value={editShgModal.state}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, state: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
-                  />
+                    onChange={(e) =>
+                      setEditShgModal({
+                        ...editShgModal,
+                        state: e.target.value,
+                        district: '',
+                        block: '',
+                        panchayat: '',
+                        village: '',
+                        tola: '',
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="">-- Select State --</option>
+                    {cascadeStates.map((st) => (
+                      <option key={st} value={st} className="bg-slate-900">
+                        {st}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">District *</label>
-                  <input
-                    type="text"
+                  <select
                     required
-                    list="shg-districts"
+                    disabled={!editShgModal.state}
                     value={editShgModal.district}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, district: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
-                  />
+                    onChange={(e) =>
+                      setEditShgModal({
+                        ...editShgModal,
+                        district: e.target.value,
+                        block: '',
+                        panchayat: '',
+                        village: '',
+                        tola: '',
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <option value="">{editShgModal.state ? '-- Select District --' : 'Select State first'}</option>
+                    {editShgDistrictOptions.map((dst) => (
+                      <option key={dst} value={dst} className="bg-slate-900">
+                        {dst}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">Block *</label>
-                  <input
-                    type="text"
+                  <select
                     required
-                    list="shg-blocks"
+                    disabled={!editShgModal.district}
                     value={editShgModal.block}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, block: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
-                  />
+                    onChange={(e) =>
+                      setEditShgModal({
+                        ...editShgModal,
+                        block: e.target.value,
+                        panchayat: '',
+                        village: '',
+                        tola: '',
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <option value="">{editShgModal.district ? '-- Select Block --' : 'Select District first'}</option>
+                    {editShgBlockOptions.map((blk) => (
+                      <option key={blk} value={blk} className="bg-slate-900">
+                        {blk}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">Gram Panchayat *</label>
+                  <select
+                    required
+                    disabled={!editShgModal.block}
+                    value={editShgModal.panchayat}
+                    onChange={(e) =>
+                      setEditShgModal({
+                        ...editShgModal,
+                        panchayat: e.target.value,
+                        village: '',
+                        tola: '',
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <option value="">{editShgModal.block ? '-- Select Panchayat --' : 'Select Block first'}</option>
+                    {editShgPanchayatOptions.map((pan) => (
+                      <option key={pan} value={pan} className="bg-slate-900">
+                        {pan}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Village *</label>
+                  <select
+                    required
+                    disabled={!editShgModal.panchayat}
+                    value={editShgModal.village}
+                    onChange={(e) =>
+                      setEditShgModal({
+                        ...editShgModal,
+                        village: e.target.value,
+                        tola: '',
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <option value="">{editShgModal.panchayat ? '-- Select Village --' : 'Select Panchayat first'}</option>
+                    {editShgVillageOptions.map((v) => (
+                      <option key={v} value={v} className="bg-slate-900">
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Tola / Hamlet</label>
                   <input
                     type="text"
-                    required
-                    list="shg-panchayats"
-                    value={editShgModal.panchayat}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, panchayat: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
+                    disabled={!editShgModal.village}
+                    placeholder={editShgModal.village ? 'e.g. Purab Tola, Ward 2' : 'Select Village first'}
+                    value={editShgModal.tola}
+                    onChange={(e) => setEditShgModal({ ...editShgModal, tola: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-slate-300 font-medium mb-1">Village / Hamlet *</label>
-                  <input
-                    type="text"
-                    required
-                    value={editShgModal.village}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, village: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-medium mb-1">Full Address Line</label>
-                  <input
-                    type="text"
-                    value={editShgModal.address}
-                    onChange={(e) => setEditShgModal({ ...editShgModal, address: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">Full Address Line</label>
+                <input
+                  type="text"
+                  disabled={!editShgModal.village}
+                  value={editShgModal.address}
+                  onChange={(e) => setEditShgModal({ ...editShgModal, address: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-sm focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
+                />
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
@@ -3248,15 +3903,16 @@ export const MasterPage: React.FC = () => {
                       <label className="block text-slate-400 text-[10px] font-medium mb-1">District</label>
                       <select
                         value={userShgDistrict}
+                        disabled={!userShgState}
                         onChange={(e) => {
                           setUserShgDistrict(e.target.value);
                           setUserShgBlock('');
                           setUserShgPanchayat('');
                           setUserShgVillage('');
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
                       >
-                        <option value="">All Districts ({userShgDistricts.length})</option>
+                        <option value="">{userShgState ? `All Districts (${userShgDistricts.length})` : 'Select State first'}</option>
                         {userShgDistricts.map((dst) => (
                           <option key={dst} value={dst}>{dst}</option>
                         ))}
@@ -3268,14 +3924,15 @@ export const MasterPage: React.FC = () => {
                       <label className="block text-slate-400 text-[10px] font-medium mb-1">Block</label>
                       <select
                         value={userShgBlock}
+                        disabled={!userShgDistrict}
                         onChange={(e) => {
                           setUserShgBlock(e.target.value);
                           setUserShgPanchayat('');
                           setUserShgVillage('');
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
                       >
-                        <option value="">All Blocks ({userShgBlocks.length})</option>
+                        <option value="">{userShgDistrict ? `All Blocks (${userShgBlocks.length})` : 'Select District first'}</option>
                         {userShgBlocks.map((blk) => (
                           <option key={blk} value={blk}>{blk}</option>
                         ))}
@@ -3287,13 +3944,14 @@ export const MasterPage: React.FC = () => {
                       <label className="block text-slate-400 text-[10px] font-medium mb-1">Panchayat</label>
                       <select
                         value={userShgPanchayat}
+                        disabled={!userShgBlock}
                         onChange={(e) => {
                           setUserShgPanchayat(e.target.value);
                           setUserShgVillage('');
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
                       >
-                        <option value="">All Panchayats ({userShgPanchayats.length})</option>
+                        <option value="">{userShgBlock ? `All Panchayats (${userShgPanchayats.length})` : 'Select Block first'}</option>
                         {userShgPanchayats.map((pan) => (
                           <option key={pan} value={pan}>{pan}</option>
                         ))}
@@ -3305,10 +3963,11 @@ export const MasterPage: React.FC = () => {
                       <label className="block text-slate-400 text-[10px] font-medium mb-1">Village</label>
                       <select
                         value={userShgVillage}
+                        disabled={!userShgPanchayat}
                         onChange={(e) => setUserShgVillage(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed"
                       >
-                        <option value="">All Villages ({userShgVillages.length})</option>
+                        <option value="">{userShgPanchayat ? `All Villages (${userShgVillages.length})` : 'Select Panchayat first'}</option>
                         {userShgVillages.map((v) => (
                           <option key={v} value={v}>{v}</option>
                         ))}
@@ -3592,6 +4251,300 @@ export const MasterPage: React.FC = () => {
                   className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-lg shadow-indigo-600/25 transition cursor-pointer"
                 >
                   Create User
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT USER MODAL */}
+      {editUserModal.open && editUserModal.user && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
+                <Edit3 className="w-5 h-5 text-emerald-400" />
+                Edit User: @{editUserModal.user.username}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditUserModal((prev) => ({ ...prev, open: false, user: null }))}
+                className="text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditUser} className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-slate-400 font-medium mb-1">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editUserModal.fullName}
+                    onChange={(e) => setEditUserModal({ ...editUserModal, fullName: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 font-medium mb-1">Role *</label>
+                  <select
+                    value={editUserModal.role}
+                    onChange={(e) =>
+                      setEditUserModal({
+                        ...editUserModal,
+                        role: e.target.value as any,
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 focus:outline-none focus:border-emerald-500"
+                  >
+                    {editUserModal.user.role === 'super_admin' && (
+                      <option value="super_admin">Super Admin (Global)</option>
+                    )}
+                    <option value="admin">Admin (MIS Administrator)</option>
+                    <option value="do">DO (Development Officer - Multi/Single SHG)</option>
+                    <option value="shg">SHG Operator (Field PWA - Single SHG)</option>
+                    <option value="operator">Operator (Field PWA - Single SHG)</option>
+                    <option value="viewer">Viewer (Read-only Audit)</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={editUserModal.isActive}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, isActive: e.target.checked })}
+                  className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-emerald-500"
+                />
+                <span>Account is Active</span>
+              </label>
+
+              {(editUserModal.role === 'do' ||
+                editUserModal.role === 'shg' ||
+                editUserModal.role === 'operator') && (
+                <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+                    <div>
+                      <div className="font-semibold text-emerald-400 text-xs">
+                        {editUserModal.role === 'do'
+                          ? 'Assigned SHGs for DO (1 or more)'
+                          : 'Target SHG for Field PWA Operator (Exactly 1 required)'}
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {editUserModal.role === 'do'
+                          ? 'DOs with multiple SHGs will choose which SHG to open when logging into the PWA.'
+                          : 'Converting to SHG Operator is allowed only when exactly 1 SHG is selected.'}
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        (editUserModal.role === 'shg' || editUserModal.role === 'operator') &&
+                        editUserModal.assignedGroupIds.length !== 1
+                          ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                          : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      }`}
+                    >
+                      {editUserModal.assignedGroupIds.length} Selected
+                    </span>
+                  </div>
+
+                  {(editUserModal.role === 'shg' || editUserModal.role === 'operator') &&
+                    editUserModal.assignedGroupIds.length !== 1 && (
+                      <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px]">
+                        {editUserModal.assignedGroupIds.length > 1
+                          ? `Multiple SHGs (${editUserModal.assignedGroupIds.length}) are currently assigned. Uncheck extra SHGs so exactly 1 remains before switching role to SHG Operator.`
+                          : 'Please select exactly 1 SHG below for the SHG Operator role.'}
+                      </div>
+                    )}
+
+                  {/* Cascading Location Filters */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <select
+                      value={userShgState}
+                      onChange={(e) => {
+                        setUserShgState(e.target.value);
+                        setUserShgDistrict('');
+                        setUserShgBlock('');
+                        setUserShgPanchayat('');
+                        setUserShgVillage('');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs"
+                    >
+                      <option value="">All States</option>
+                      {userShgStates.map((st) => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={userShgDistrict}
+                      disabled={!userShgState}
+                      onChange={(e) => {
+                        setUserShgDistrict(e.target.value);
+                        setUserShgBlock('');
+                        setUserShgPanchayat('');
+                        setUserShgVillage('');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs disabled:opacity-45"
+                    >
+                      <option value="">All Districts</option>
+                      {userShgDistricts.map((dst) => (
+                        <option key={dst} value={dst}>{dst}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={userShgBlock}
+                      disabled={!userShgDistrict}
+                      onChange={(e) => {
+                        setUserShgBlock(e.target.value);
+                        setUserShgPanchayat('');
+                        setUserShgVillage('');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs disabled:opacity-45"
+                    >
+                      <option value="">All Blocks</option>
+                      {userShgBlocks.map((blk) => (
+                        <option key={blk} value={blk}>{blk}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={userShgPanchayat}
+                      disabled={!userShgBlock}
+                      onChange={(e) => {
+                        setUserShgPanchayat(e.target.value);
+                        setUserShgVillage('');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs disabled:opacity-45"
+                    >
+                      <option value="">All Panchayats</option>
+                      {userShgPanchayats.map((pan) => (
+                        <option key={pan} value={pan}>{pan}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={userShgVillage}
+                      disabled={!userShgPanchayat}
+                      onChange={(e) => setUserShgVillage(e.target.value)}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs disabled:opacity-45"
+                    >
+                      <option value="">All Villages</option>
+                      {userShgVillages.map((v) => (
+                        <option key={v} value={v}>{v}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* SHG Checklist */}
+                  <div className="max-h-44 overflow-y-auto rounded-xl border border-slate-800 bg-slate-900/90 divide-y divide-slate-800/60 p-1">
+                    {userFilteredShgs.map((g) => {
+                      const isChecked = editUserModal.assignedGroupIds.includes(g.id);
+                      return (
+                        <label
+                          key={g.id}
+                          className={`flex items-center justify-between p-2 rounded-lg cursor-pointer transition ${
+                            isChecked ? 'bg-emerald-500/10' : 'hover:bg-slate-800/50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  if (editUserModal.role === 'shg' || editUserModal.role === 'operator') {
+                                    // For SHG Operator role, selecting an SHG sets it cleanly
+                                    setEditUserModal({
+                                      ...editUserModal,
+                                      assignedGroupIds: [g.id],
+                                    });
+                                  } else {
+                                    setEditUserModal({
+                                      ...editUserModal,
+                                      assignedGroupIds: Array.from(
+                                        new Set([...editUserModal.assignedGroupIds, g.id])
+                                      ),
+                                    });
+                                  }
+                                } else {
+                                  setEditUserModal({
+                                    ...editUserModal,
+                                    assignedGroupIds: editUserModal.assignedGroupIds.filter((id) => id !== g.id),
+                                  });
+                                }
+                              }}
+                              className="rounded bg-slate-800 border-slate-700 text-emerald-500"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-100">{g.name}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {g.village || g.panchayat}, {g.block}, {g.district}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {g.memberCount || 0} members
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {editUserModal.assignedGroupIds.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-1.5 rounded-xl bg-slate-900 border border-slate-800">
+                      {editUserModal.assignedGroupIds.map((id) => {
+                        const grp = shgs.find((g) => g.id === id);
+                        return (
+                          <span
+                            key={id}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 text-[11px]"
+                          >
+                            {grp?.name || id}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditUserModal({
+                                  ...editUserModal,
+                                  assignedGroupIds: editUserModal.assignedGroupIds.filter((gid) => gid !== id),
+                                })
+                              }
+                              className="hover:text-rose-400 ml-0.5 cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditUserModal((prev) => ({ ...prev, open: false, user: null }))}
+                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-medium hover:bg-slate-700 transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    editUserModal.saving ||
+                    ((editUserModal.role === 'shg' || editUserModal.role === 'operator') &&
+                      editUserModal.assignedGroupIds.length !== 1) ||
+                    (editUserModal.role === 'do' && editUserModal.assignedGroupIds.length === 0)
+                  }
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-medium shadow-lg shadow-emerald-600/25 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {editUserModal.saving ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>

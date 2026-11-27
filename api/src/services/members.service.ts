@@ -1,9 +1,10 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { depositItems, deposits, loans, members, repayments } from '../db/schema';
+import { cycles, loans, memberCycle, members } from '../db/schema';
 import { notFound } from '../lib/errors';
 
 export type MemberRow = typeof members.$inferSelect;
+export type MemberCycleRow = typeof memberCycle.$inferSelect;
 
 const formatAcres = (value: string | null): string | null => {
   if (value === null) return null;
@@ -11,13 +12,32 @@ const formatAcres = (value: string | null): string | null => {
   return `${n.toFixed(1)} ${n === 1 ? 'Acre' : 'Acres'}`;
 };
 
+export function serializeMemberCycle(mc?: MemberCycleRow | null) {
+  if (!mc) return null;
+  return {
+    cycleId: mc.cycleId,
+    totalDeposit: mc.totalDeposit,
+    totalStamps: mc.totalStamps,
+    totalNumberOfLoans: mc.totalNumberOfLoans,
+    totalLoan: mc.totalLoan,
+    totalOutstanding: mc.totalOutstanding,
+    totalRepaymentsPrincipal: mc.totalRepaymentsPrincipal,
+    totalRepaymentsInterest: mc.totalRepaymentsInterest,
+    totalRepaid: mc.totalRepaymentsPrincipal + mc.totalRepaymentsInterest,
+    currentBalance: mc.currentBalance,
+  };
+}
+
 /**
  * Member shape. Field names match the PWA's member objects. `agriLand` /
  * `irrigatedLand` keep the PWA's display strings ("1.5 Acres"); the numeric
  * values are exposed as `*Acres`. `idNo` (government ID) is only included on the
- * detail route.
+ * detail route. `cycleStats` carries the authoritative `member_cycle` totals.
  */
-export function serializeMember(m: MemberRow, opts: { includeIdNo?: boolean } = {}) {
+export function serializeMember(
+  m: MemberRow,
+  opts: { includeIdNo?: boolean; cycleRow?: MemberCycleRow | null } = {},
+) {
   return {
     id: m.id,
     hhNo: m.hhNo,
@@ -38,19 +58,33 @@ export function serializeMember(m: MemberRow, opts: { includeIdNo?: boolean } = 
     incomeSource: m.incomeSource,
     isActive: m.isActive,
     joinedOn: m.joinedOn,
+    cycleStats: serializeMemberCycle(opts.cycleRow),
   };
 }
 
 export async function listMembers(db: Db, groupId: string, opts: { includeInactive?: boolean } = {}) {
-  const rows = await db
-    .select()
-    .from(members)
-    .where(opts.includeInactive ? eq(members.groupId, groupId) : and(eq(members.groupId, groupId), eq(members.isActive, true)))
-    .orderBy(asc(members.hhNo));
-  return rows.map((m) => serializeMember(m));
+  const [[currentCycle], rows] = await Promise.all([
+    db
+      .select({ id: cycles.id })
+      .from(cycles)
+      .where(and(eq(cycles.groupId, groupId), eq(cycles.isCurrent, true)))
+      .limit(1),
+    db
+      .select()
+      .from(members)
+      .where(opts.includeInactive ? eq(members.groupId, groupId) : and(eq(members.groupId, groupId), eq(members.isActive, true)))
+      .orderBy(asc(members.hhNo)),
+  ]);
+
+  const mcRows = currentCycle
+    ? await db.select().from(memberCycle).where(eq(memberCycle.cycleId, currentCycle.id))
+    : [];
+  const mcByMember = new Map(mcRows.map((r) => [r.memberId, r]));
+
+  return rows.map((m) => serializeMember(m, { cycleRow: mcByMember.get(m.id) ?? null }));
 }
 
-/** Member profile + the 3-number financial overview of the PWA's MemberDetailModal. */
+/** Member profile + `member_cycle` financial overview for the PWA's MemberDetailModal. */
 export async function getMemberDetail(db: Db, groupId: string, memberId: string) {
   const [member] = await db
     .select()
@@ -59,34 +93,43 @@ export async function getMemberDetail(db: Db, groupId: string, memberId: string)
     .limit(1);
   if (!member) throw notFound('Member');
 
-  const [[savings], [loan], [repaid]] = await Promise.all([
+  const [[currentCycle], [loanCount]] = await Promise.all([
     db
-      .select({ value: sql<number>`coalesce(sum(${depositItems.amount}), 0)::int` })
-      .from(depositItems)
-      .innerJoin(deposits, eq(deposits.id, depositItems.depositId))
-      .where(and(eq(deposits.groupId, groupId), eq(depositItems.memberId, memberId))),
+      .select({ id: cycles.id })
+      .from(cycles)
+      .where(and(eq(cycles.groupId, groupId), eq(cycles.isCurrent, true)))
+      .limit(1),
     db
       .select({
-        activePrincipal: sql<number>`coalesce(sum(${loans.principalAmount}) filter (where ${loans.status} = 'active'), 0)::int`,
         activeCount: sql<number>`count(*) filter (where ${loans.status} = 'active')::int`,
-        totalCount: sql<number>`count(*)::int`,
       })
       .from(loans)
       .where(and(eq(loans.groupId, groupId), eq(loans.memberId, memberId))),
-    db
-      .select({ value: sql<number>`coalesce(sum(${repayments.amountPaid}), 0)::int` })
-      .from(repayments)
-      .where(and(eq(repayments.groupId, groupId), eq(repayments.memberId, memberId))),
   ]);
 
+  let mcRow: MemberCycleRow | null = null;
+  if (currentCycle) {
+    const [row] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, currentCycle.id), eq(memberCycle.memberId, memberId)))
+      .limit(1);
+    mcRow = row ?? null;
+  }
+
   return {
-    ...serializeMember(member, { includeIdNo: true }),
+    ...serializeMember(member, { includeIdNo: true, cycleRow: mcRow }),
     overview: {
-      totalSavings: savings.value,
-      activeLoanPrincipal: loan.activePrincipal,
-      activeLoanCount: loan.activeCount,
-      totalLoanCount: loan.totalCount,
-      totalRepaid: repaid.value,
+      totalSavings: mcRow?.totalDeposit ?? 0,
+      totalStamps: mcRow?.totalStamps ?? 0,
+      activeLoanPrincipal: mcRow?.totalOutstanding ?? 0,
+      activeLoanCount: loanCount.activeCount,
+      totalLoanCount: mcRow?.totalNumberOfLoans ?? 0,
+      totalLoan: mcRow?.totalLoan ?? 0,
+      totalRepaymentsPrincipal: mcRow?.totalRepaymentsPrincipal ?? 0,
+      totalRepaymentsInterest: mcRow?.totalRepaymentsInterest ?? 0,
+      totalRepaid: (mcRow?.totalRepaymentsPrincipal ?? 0) + (mcRow?.totalRepaymentsInterest ?? 0),
+      currentBalance: mcRow?.currentBalance ?? 0,
     },
   };
 }

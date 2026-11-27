@@ -20,67 +20,229 @@ function getApiBase(): string {
     const cleaned = rootApi.replace(/\/+$/, '');
     return cleaned.endsWith('/admin') ? cleaned : `${cleaned}/admin`;
   }
+  if (
+    import.meta.env?.PROD ||
+    (typeof window !== 'undefined' &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1')
+  ) {
+    return 'https://api.empty-haze-e864.workers.dev/admin';
+  }
   return 'http://localhost:8787/admin';
 }
 
 const API_BASE = getApiBase();
+const CACHE_KEY_PREFIX = 'mis_bootstrap_cache_v1_';
+const REQUEST_TIMEOUT_MS = 25_000;
+
+export interface BootstrapPayload {
+  dashboard: {
+    kpis: DashboardKPIs;
+    districtDistribution: { district: string; groupCount: number }[];
+  };
+  groups: SHGGroup[];
+  locations: LocationHierarchy;
+}
 
 class ApiClient {
   private token: string | null = null;
+  private refreshToken: string | null = null;
+  private refreshPromise: Promise<boolean> | null = null;
+  private onAuthExpiredCb: (() => void) | null = null;
 
   constructor() {
     this.token = localStorage.getItem('mis_auth_token');
+    this.refreshToken = localStorage.getItem('mis_refresh_token');
   }
 
-  setToken(t: string | null) {
+  setOnAuthExpired(cb: (() => void) | null) {
+    this.onAuthExpiredCb = cb;
+  }
+
+  setToken(t: string | null, refresh?: string | null) {
     this.token = t;
     if (t) localStorage.setItem('mis_auth_token', t);
     else localStorage.removeItem('mis_auth_token');
+
+    if (refresh !== undefined) {
+      this.refreshToken = refresh;
+      if (refresh) localStorage.setItem('mis_refresh_token', refresh);
+      else localStorage.removeItem('mis_refresh_token');
+    }
   }
 
   getToken() {
     return this.token;
   }
 
-  private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
-    const headers = new Headers(options.headers);
-    headers.set('Content-Type', 'application/json');
-    if (this.token) {
-      headers.set('Authorization', `Bearer ${this.token}`);
-    }
-
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const res = await fetch(`${API_BASE}${path}`, {
-        ...options,
-        headers,
-      });
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error?.message || `API error ${res.status}`);
+  private async tryRefreshToken(): Promise<boolean> {
+    if (!this.refreshToken) return false;
+    if (this.refreshPromise) return this.refreshPromise;
+
+    this.refreshPromise = (async () => {
+      try {
+        const res = await this.fetchWithTimeout(`${API_BASE}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: this.refreshToken }),
+        });
+        if (!res.ok) return false;
+        const json = await res.json();
+        const session = json.data;
+        if (!session?.accessToken) return false;
+        this.setToken(session.accessToken, session.refreshToken ?? this.refreshToken);
+        if (session.user) {
+          localStorage.setItem('mis_user', JSON.stringify(session.user));
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.refreshPromise = null;
+      }
+    })();
+
+    return this.refreshPromise;
+  }
+
+  private handleSessionExpired() {
+    this.setToken(null, null);
+    localStorage.removeItem('mis_user');
+    this.onAuthExpiredCb?.();
+  }
+
+  private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+    const method = (options.method ?? 'GET').toUpperCase();
+    const canRetryTransient = method === 'GET';
+    const maxAttempts = canRetryTransient ? 2 : 1;
+
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const headers = new Headers(options.headers);
+      headers.set('Content-Type', 'application/json');
+      if (this.token) {
+        headers.set('Authorization', `Bearer ${this.token}`);
       }
 
-      const json = await res.json();
-      return json.data as T;
-    } catch (err) {
-      console.warn(`[MIS API] Request to ${path} failed or offline, using fallback state:`, err);
-      throw err;
+      try {
+        let res = await this.fetchWithTimeout(`${API_BASE}${path}`, {
+          ...options,
+          headers,
+        });
+
+        // Transparently refresh expired access token on 401 (except auth endpoints)
+        if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
+          const refreshed = await this.tryRefreshToken();
+          if (refreshed && this.token) {
+            headers.set('Authorization', `Bearer ${this.token}`);
+            res = await this.fetchWithTimeout(`${API_BASE}${path}`, {
+              ...options,
+              headers,
+            });
+          }
+
+          if (res.status === 401) {
+            this.handleSessionExpired();
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error?.message || 'Session expired. Please sign in again.');
+          }
+        }
+
+        if (!res.ok) {
+          if (canRetryTransient && res.status >= 502 && res.status <= 504 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          const errorData = await res.json().catch(() => ({}));
+          throw new Error(errorData.error?.message || `API error ${res.status}`);
+        }
+
+        const json = await res.json();
+        return json.data as T;
+      } catch (err) {
+        lastError = err;
+        const isTransient =
+          err instanceof DOMException ||
+          (err instanceof TypeError && err.message.toLowerCase().includes('fetch'));
+        if (canRetryTransient && isTransient && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('Request failed');
+  }
+
+  // Bootstrap cache helpers for instant 0ms hydration on reload
+  getCachedBootstrap(userId?: string | null): BootstrapPayload | null {
+    if (!userId) return null;
+    try {
+      const raw = localStorage.getItem(`${CACHE_KEY_PREFIX}${userId}`);
+      return raw ? (JSON.parse(raw) as BootstrapPayload) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveCachedBootstrap(userId: string | null | undefined, payload: BootstrapPayload) {
+    if (!userId) return;
+    try {
+      localStorage.setItem(`${CACHE_KEY_PREFIX}${userId}`, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  clearCachedBootstrap(userId?: string | null) {
+    try {
+      if (userId) {
+        localStorage.removeItem(`${CACHE_KEY_PREFIX}${userId}`);
+      } else {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k?.startsWith(CACHE_KEY_PREFIX)) localStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
   // Auth
   async login(username: string, password: string) {
-    const data = await this.request<{ accessToken: string; user: MISUser }>('/auth/login', {
+    const data = await this.request<{ accessToken: string; refreshToken?: string; user: MISUser }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     });
-    this.setToken(data.accessToken);
+    this.setToken(data.accessToken, data.refreshToken ?? null);
     localStorage.setItem('mis_user', JSON.stringify(data.user));
     return data;
   }
 
   logout() {
-    this.setToken(null);
+    const rt = this.refreshToken;
+    const user = this.getUser();
+    if (rt) {
+      fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: rt }),
+      }).catch(() => undefined);
+    }
+    this.clearCachedBootstrap(user?.id);
+    this.setToken(null, null);
     localStorage.removeItem('mis_user');
   }
 
@@ -95,54 +257,32 @@ class ApiClient {
     }
   }
 
+  // Combined fast initial load
+  async getBootstrap(): Promise<BootstrapPayload> {
+    try {
+      return await this.request<BootstrapPayload>('/bootstrap');
+    } catch (err) {
+      // Fallback if hitting an older API build without /bootstrap
+      if (err instanceof Error && err.message.includes('404')) {
+        const [dashboard, groups, locations] = await Promise.all([
+          this.getDashboard(),
+          this.getGroups(),
+          this.getLocations(),
+        ]);
+        return { dashboard, groups, locations };
+      }
+      throw err;
+    }
+  }
+
   // Dashboard
   async getDashboard(): Promise<{ kpis: DashboardKPIs; districtDistribution: { district: string; groupCount: number }[] }> {
-    try {
-      return await this.request('/dashboard');
-    } catch {
-      return {
-        kpis: {
-          totalGroups: 0,
-          totalMembers: 0,
-          totalActivePortfolio: 0,
-          activeLoansCount: 0,
-          totalSavingsCollected: 0,
-          pendingApprovals: {
-            totalCount: 0,
-            totalAmount: 0,
-            depositsCount: 0,
-            loansCount: 0,
-          },
-        },
-        districtDistribution: [],
-      };
-    }
+    return this.request('/dashboard');
   }
 
   // Locations
   async getLocations(): Promise<LocationHierarchy> {
-    try {
-      return await this.request('/locations');
-    } catch {
-      return {
-        states: ['Bihar'],
-        districts: ['Nalanda', 'Patna'],
-        blocks: ['Bihar Sharif', 'Danapur', 'Maner', 'Phulwari Sharif'],
-        panchayats: ['Haldichhapra', 'Maghra', 'Rampur', 'Saguna'],
-        hierarchy: {
-          Bihar: {
-            Patna: {
-              'Phulwari Sharif': ['Rampur'],
-              Danapur: ['Saguna'],
-              Maner: ['Haldichhapra'],
-            },
-            Nalanda: {
-              'Bihar Sharif': ['Maghra'],
-            },
-          },
-        },
-      };
-    }
+    return this.request('/locations');
   }
 
   // Groups
@@ -154,11 +294,8 @@ class ApiClient {
     if (filters.panchayat) q.set('panchayat', filters.panchayat);
     if (filters.search) q.set('search', filters.search);
 
-    try {
-      return await this.request(`/groups?${q.toString()}`);
-    } catch {
-      return [];
-    }
+    const qs = q.toString();
+    return this.request(qs ? `/groups?${qs}` : '/groups');
   }
 
   async getGroupDetail(id: string): Promise<any> {
@@ -195,18 +332,8 @@ class ApiClient {
     if (filters.panchayat) q.set('panchayat', filters.panchayat);
     if (filters.search) q.set('search', filters.search);
 
-    try {
-      return await this.request(`/master/locations?${q.toString()}`);
-    } catch {
-      return [
-        { id: 'loc-1', state: 'Bihar', district: 'Patna', block: 'Phulwari Sharif', panchayat: 'Rampur', village: 'Rampur', pincode: '801505', isActive: true, linkedGroupCount: 1 },
-        { id: 'loc-2', state: 'Bihar', district: 'Patna', block: 'Phulwari Sharif', panchayat: 'Rampur', village: 'Korji', pincode: '801505', isActive: true, linkedGroupCount: 0 },
-        { id: 'loc-3', state: 'Bihar', district: 'Patna', block: 'Danapur', panchayat: 'Saguna', village: 'Saguna More', pincode: '801503', isActive: true, linkedGroupCount: 1 },
-        { id: 'loc-4', state: 'Bihar', district: 'Patna', block: 'Danapur', panchayat: 'Saguna', village: 'Mustafapur', pincode: '801503', isActive: true, linkedGroupCount: 0 },
-        { id: 'loc-5', state: 'Bihar', district: 'Patna', block: 'Maner', panchayat: 'Haldichhapra', village: 'Haldichhapra', pincode: '801108', isActive: true, linkedGroupCount: 0 },
-        { id: 'loc-6', state: 'Bihar', district: 'Nalanda', block: 'Bihar Sharif', panchayat: 'Maghra', village: 'Maghra', pincode: '803101', isActive: true, linkedGroupCount: 1 },
-      ];
-    }
+    const qs = q.toString();
+    return this.request(qs ? `/master/locations?${qs}` : '/master/locations');
   }
 
   async createMasterLocation(input: { state: string; district: string; block: string; panchayat: string; village: string; pincode?: string }): Promise<MasterLocation> {
@@ -262,29 +389,17 @@ class ApiClient {
     if (filters.toDate) q.set('toDate', filters.toDate);
     if (filters.status) q.set('status', filters.status);
 
-    try {
-      return await this.request(`/finance/transactions?${q.toString()}`);
-    } catch {
-      return {
-        summary: {
-          pendingCount: 0,
-          approvedCount: 0,
-          pendingAmount: 0,
-          approvedAmount: 0,
-        },
-        shgs: [],
-      };
-    }
+    return this.request(`/finance/transactions?${q.toString()}`);
   }
 
-  async approveTransaction(type: 'deposit' | 'loan', id: string, action: 'approve' | 'reject') {
+  async approveTransaction(type: 'deposit' | 'loan' | 'repayment', id: string, action: 'approve' | 'reject') {
     return this.request('/finance/approve', {
       method: 'POST',
       body: JSON.stringify({ type, id, action }),
     });
   }
 
-  async editPendingTransaction(type: 'deposit' | 'loan', id: string, patch: any) {
+  async editPendingTransaction(type: 'deposit' | 'loan' | 'repayment', id: string, patch: any) {
     return this.request(`/finance/transactions/${type}/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -344,14 +459,7 @@ class ApiClient {
     if (filters.toDate) q.set('toDate', filters.toDate);
     if (filters.type) q.set('type', filters.type);
 
-    try {
-      return await this.request(`/finance/ledger?${q.toString()}`);
-    } catch {
-      return {
-        summary: { totalCredit: 0, totalDebit: 0, netBalance: 0, totalEntries: 0 },
-        entries: [],
-      };
-    }
+    return this.request(`/finance/ledger?${q.toString()}`);
   }
 
   // Users
@@ -360,75 +468,8 @@ class ApiClient {
     if (filters.role) q.set('role', filters.role);
     if (filters.groupId) q.set('groupId', filters.groupId);
 
-    try {
-      return await this.request(`/master/users?${q.toString()}`);
-    } catch {
-      return [
-        {
-          id: 'u-admin',
-          username: 'admin',
-          fullName: 'MIS Master Administrator',
-          role: 'admin',
-          language: 'en',
-          isActive: true,
-          isLocked: false,
-          failedLoginCount: 0,
-          createdAt: '2026-01-01T00:00:00Z',
-        },
-        {
-          id: 'u-do-1',
-          username: 'patna_do',
-          fullName: 'Rajesh Kumar (DO Patna)',
-          role: 'do',
-          assignedGroupIds: ['g-1', 'g-2'],
-          assignedGroupNames: ['Lakshi Group', 'Pragati Mahila Mandal'],
-          language: 'en',
-          isActive: true,
-          isLocked: false,
-          failedLoginCount: 0,
-          createdAt: '2026-01-10T00:00:00Z',
-        },
-        {
-          id: 'u-1',
-          username: 'lakshigroup',
-          fullName: 'Lakshi SHG Recording User',
-          role: 'shg',
-          groupId: 'g-1',
-          groupName: 'Lakshi Group',
-          language: 'en',
-          isActive: true,
-          isLocked: false,
-          failedLoginCount: 0,
-          lastLoginAt: '2026-03-23T08:30:00Z',
-          createdAt: '2026-01-05T00:00:00Z',
-        },
-        {
-          id: 'u-2',
-          username: 'pragatigroup',
-          fullName: 'Pragati SHG Recording User',
-          role: 'shg',
-          groupId: 'g-2',
-          groupName: 'Pragati Mahila Mandal',
-          language: 'en',
-          isActive: true,
-          isLocked: false,
-          failedLoginCount: 0,
-          lastLoginAt: '2026-03-20T12:00:00Z',
-          createdAt: '2026-02-01T00:00:00Z',
-        },
-        {
-          id: 'u-viewer',
-          username: 'auditor_viewer',
-          fullName: 'State Audit Officer',
-          role: 'viewer',
-          language: 'en',
-          isActive: true,
-          isLocked: false,
-          failedLoginCount: 0,
-          createdAt: '2026-02-15T00:00:00Z',
-        },
-      ];
-    }
+    const qs = q.toString();
+    return this.request(qs ? `/master/users?${qs}` : '/master/users');
   }
 
   async createUser(user: any) {
@@ -461,63 +502,7 @@ class ApiClient {
 
   // Settings
   async getSettings(): Promise<SystemSettingsData> {
-    try {
-      return await this.request('/settings');
-    } catch {
-      return {
-        rateOfInterest: {
-          monthlyRate: '0.0200',
-          percentage: '2.0%',
-          annualRate: '24.0%',
-          description: 'Simple interest calculated monthly on original principal disbursed',
-        },
-        validationRules: {
-          defaultStampValue: 50,
-          maxLoanAmount: 50000,
-          maxStampsPerMeeting: 5,
-          requireApproval: true,
-          description: 'Global threshold defaults applied to newly registered SHGs',
-        },
-        accessControl: {
-          allowViewerExport: true,
-          enforcePasswordExpiry: false,
-          roles: [
-            {
-              role: 'admin',
-              label: 'Administrator',
-              description: 'Full administrative control, cross-SHG oversight, rule updates, user provisioning',
-              canApprove: true,
-              canEditSettings: true,
-              canManageUsers: true,
-            },
-            {
-              role: 'do',
-              label: 'DO (Development Officer)',
-              description: 'Supervises and manages multiple SHGs across assigned geography',
-              canApprove: true,
-              canEditSettings: false,
-              canManageUsers: false,
-            },
-            {
-              role: 'shg',
-              label: 'SHG User',
-              description: 'Field app recording user who has access to the PWA for the specified SHG',
-              canApprove: false,
-              canEditSettings: false,
-              canManageUsers: false,
-            },
-            {
-              role: 'viewer',
-              label: 'Auditor / Viewer',
-              description: 'Read-only access to SHG ledger, passbook, and dashboards',
-              canApprove: false,
-              canEditSettings: false,
-              canManageUsers: false,
-            },
-          ],
-        },
-      };
-    }
+    return this.request('/settings');
   }
 
   async updateSettings(patch: Record<string, string>) {

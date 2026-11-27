@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Loader2 } from 'lucide-react';
+import { useLanguage } from '../context/LanguageContext';
 import { useToast } from '../context/ToastContext';
 
 /**
@@ -19,6 +20,7 @@ export default function LoadingButton({
   children,
   ...rest
 }) {
+  const { t } = useLanguage();
   const toast = useToast();
   const [internalLoading, setInternalLoading] = useState(false);
   const mountedRef = useRef(true);
@@ -59,7 +61,7 @@ export default function LoadingButton({
         }
       }
     } catch (err) {
-      toast.error(err?.message || 'Action failed');
+      toast.error(err?.message || t('actionFailed'));
     } finally {
       if (mountedRef.current) {
         setInternalLoading(false);

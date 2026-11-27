@@ -1,11 +1,12 @@
-import { and, count, desc, eq, exists, gte, inArray, lte, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, exists, gte, inArray, lte, ne, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { depositItems, deposits, members } from '../db/schema';
-import { assertDateAllowed } from '../lib/dates';
+import { assertDateAllowed, getWeekRangeYMD } from '../lib/dates';
 import { notFound, unprocessable } from '../lib/errors';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import { getCurrentCycle, getGroupRow } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
+import { applyCycleDelta } from './cycle-totals.service';
 
 export type DepositFilters = { from?: string; to?: string; memberId?: string };
 
@@ -173,6 +174,58 @@ export async function createDeposit(tx: Db, ctx: WriteCtx, input: CreateDepositI
   const totalStamps = contributing.reduce((s, i) => s + i.stamps, 0);
   const cycle = await getCurrentCycle(tx, ctx.groupId);
 
+  // Enforce end-of-cycle deposit pause once the cycle-end week deposit is submitted.
+  if (cycle?.endDate) {
+    const endWeek = getWeekRangeYMD(cycle.endDate);
+    if (ctx.today >= endWeek.weekStartYMD || date >= endWeek.weekStartYMD) {
+      const [endWeekDep] = await tx
+        .select({ id: deposits.id, date: deposits.date })
+        .from(deposits)
+        .where(
+          and(
+            eq(deposits.groupId, ctx.groupId),
+            gte(deposits.date, endWeek.weekStartYMD),
+            lte(deposits.date, endWeek.weekEndYMD),
+            ne(deposits.approvalStatus, 'rejected'),
+          ),
+        )
+        .limit(1);
+      if (endWeekDep) {
+        throw unprocessable(
+          'Cycle end week deposit has already been submitted. All deposits are paused for payout.',
+          'DEPOSITS_PAUSED_CYCLE_END',
+          { cycleEnd: cycle.endDate, weekStart: endWeek.weekStartYMD, weekEnd: endWeek.weekEndYMD },
+        );
+      }
+    }
+  }
+
+  // Allow at most one deposit meeting per calendar week (Mon–Sun), regardless of weekday.
+  const targetWeek = getWeekRangeYMD(date);
+  const [existingWeekDep] = await tx
+    .select({ id: deposits.id, date: deposits.date })
+    .from(deposits)
+    .where(
+      and(
+        eq(deposits.groupId, ctx.groupId),
+        gte(deposits.date, targetWeek.weekStartYMD),
+        lte(deposits.date, targetWeek.weekEndYMD),
+        ne(deposits.approvalStatus, 'rejected'),
+      ),
+    )
+    .limit(1);
+  if (existingWeekDep) {
+    throw unprocessable(
+      `Only one meeting deposit is allowed per week (already recorded on ${existingWeekDep.date})`,
+      'WEEKLY_DEPOSIT_EXISTS',
+      {
+        existingDate: existingWeekDep.date,
+        weekStart: targetWeek.weekStartYMD,
+        weekEnd: targetWeek.weekEndYMD,
+      },
+    );
+  }
+
   const [deposit] = await tx
     .insert(deposits)
     .values({
@@ -184,7 +237,7 @@ export async function createDeposit(tx: Db, ctx: WriteCtx, input: CreateDepositI
       totalStamps,
       stampValue: group.stampValue,
       totalAmount: totalStamps * group.stampValue,
-      approvalStatus: group.approvalRequired ? 'pending' : 'approved',
+      approvalStatus: 'approved',
       createdBy: ctx.userId,
     })
     .returning();
@@ -195,7 +248,7 @@ export async function createDeposit(tx: Db, ctx: WriteCtx, input: CreateDepositI
       memberId: i.memberId,
       stamps: i.stamps,
       amount: i.stamps * group.stampValue,
-      approvalStatus: group.approvalRequired ? ('pending' as const) : ('approved' as const),
+      approvalStatus: 'approved' as const,
     })),
   );
 
@@ -210,6 +263,19 @@ export async function createDeposit(tx: Db, ctx: WriteCtx, input: CreateDepositI
       depositId: deposit.id,
       stamps: i.stamps,
       description: `Deposit - ${nameById.get(i.memberId)} (${i.stamps} ${i.stamps === 1 ? 'stamp' : 'stamps'})`,
+    })),
+  );
+
+  await applyCycleDelta(
+    tx,
+    ctx.groupId,
+    deposit.cycleId,
+    contributing.map((i) => ({
+      memberId: i.memberId,
+      stamps: i.stamps,
+      deposit: i.stamps * group.stampValue,
+      memberBalance: i.stamps * group.stampValue,
+      cycleBalance: i.stamps * group.stampValue,
     })),
   );
 

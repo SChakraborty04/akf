@@ -4,7 +4,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useData } from '../context/DataContext';
 import { filterByDateRange } from '../utils/calculations';
 import { formatCurrency, formatDate } from '../utils/formatters';
-import { groupItemsByWeek } from '../utils/dates';
+import { groupItemsByWeek, getCycleEndState } from '../utils/dates';
 import DateRangeFilter from '../components/DateRangeFilter';
 import QuickActionModal from '../components/QuickActionModal';
 import LoadingButton from '../components/LoadingButton';
@@ -16,6 +16,10 @@ export default function Deposits() {
   const { language, t } = useLanguage();
   const { deposits, loans = [], repayments = [], groupProfile = {}, members = [] } = useData();
   const toast = useToast();
+  const cycleEndState = useMemo(
+    () => getCycleEndState(groupProfile, deposits),
+    [groupProfile, deposits]
+  );
 
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -70,10 +74,17 @@ export default function Deposits() {
     ? listWeeks.filter((w) => w.weekKey === selectedWeekKey)
     : listWeeks;
 
-  const totalFilteredDeposits = (selectedWeekKey
-    ? visibleWeeks.flatMap((w) => w.items)
-    : filteredDeposits
-  ).reduce((sum, d) => sum + getDepositAmount(d), 0);
+  const hasNarrowFilter = Boolean(startDate || endDate || selectedWeekKey);
+  const selectedMemberObj = selectedMemberFilter
+    ? members.find((m) => m.id === selectedMemberFilter)
+    : null;
+  const totalFilteredDeposits = !hasNarrowFilter
+    ? selectedMemberObj?.cycleStats
+      ? Number(selectedMemberObj.cycleStats.totalDeposit ?? 0)
+      : !selectedMemberFilter && groupProfile?.cycle?.totalDeposit !== undefined
+        ? Number(groupProfile.cycle.totalDeposit ?? 0)
+        : filteredDeposits.reduce((sum, d) => sum + getDepositAmount(d), 0)
+    : visibleWeeks.flatMap((w) => w.items).reduce((sum, d) => sum + getDepositAmount(d), 0);
 
   const toggleExpand = (id) => {
     setExpandedDepositId((prev) => (prev === id ? null : id));
@@ -139,7 +150,7 @@ export default function Deposits() {
             spinnerClassName="w-3 h-3"
             className="text-[10px] text-slate-400 hover:text-slate-700 font-bold px-1.5 py-1 flex items-center space-x-1 cursor-pointer shrink-0"
           >
-            <span>Clear</span>
+            <span>{t('clearBtn')}</span>
           </LoadingButton>
         )}
       </div>
@@ -158,7 +169,7 @@ export default function Deposits() {
           </span>
           {selectedMemberFilter && (
             <span className="text-[10px] text-emerald-700 font-medium block truncate">
-              Filtered for: {members.find((m) => m.id === selectedMemberFilter)?.name}
+              {t('memberFilterSub')}: {members.find((m) => m.id === selectedMemberFilter)?.name}
             </span>
           )}
         </div>
@@ -166,6 +177,20 @@ export default function Deposits() {
           {formatCurrency(totalFilteredDeposits)}
         </span>
       </div>
+
+      {cycleEndState.depositsPaused && (
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex items-center justify-between gap-2 text-amber-950 shadow-xs">
+          <span className="text-xs font-semibold leading-snug">{t('cycleEndPausedBanner')}</span>
+          <LoadingButton
+            type="button"
+            minLoaderMs={120}
+            onClick={() => toast.info(t('payoutComingSoon'))}
+            className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 cursor-pointer"
+          >
+            {t('payout')}
+          </LoadingButton>
+        </div>
+      )}
 
       {/* Weekly Visualization Card */}
       <WeeklyVisualization
@@ -231,7 +256,7 @@ export default function Deposits() {
                             {dep.totalStamps ? (
                               <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-1.5 py-0.5 rounded-md inline-flex items-center space-x-1 shrink-0">
                                 <Coins className="w-2.5 h-2.5 text-emerald-600" />
-                                <span>{dep.totalStamps} stamps</span>
+                                <span>{t('stampsCountBadge').replace('{count}', dep.totalStamps)}</span>
                               </span>
                             ) : null}
                           </div>
@@ -246,7 +271,7 @@ export default function Deposits() {
                                 <span>•</span>
                                 <span className="text-emerald-700 font-semibold flex items-center space-x-1">
                                   <Users className="w-3 h-3" />
-                                  <span>{dep.memberDeposits.length} members</span>
+                                  <span>{t('membersCountUnit').replace('{count}', dep.memberDeposits.length)}</span>
                                 </span>
                               </>
                             )}
@@ -261,7 +286,7 @@ export default function Deposits() {
                           </div>
                           {specificMemberDep && (
                             <div className="text-[10px] text-slate-400">
-                              {specificMemberDep.stamps} stamps
+                              {t('stampsCountBadge').replace('{count}', specificMemberDep.stamps)}
                             </div>
                           )}
                         </div>
@@ -285,7 +310,7 @@ export default function Deposits() {
                             {t('memberContribution')}
                           </span>
                           <span className="text-emerald-700">
-                            Total: {formatCurrency(dep.amount)}
+                            {t('totalLabel')}: {formatCurrency(dep.amount)}
                           </span>
                         </div>
 
@@ -293,9 +318,9 @@ export default function Deposits() {
                           <table className="w-full text-left border-collapse">
                             <thead>
                               <tr className="bg-slate-100 text-slate-600 text-[10px] font-bold uppercase border-b border-slate-200">
-                                <th className="py-2 px-3">Member</th>
-                                <th className="py-2 px-2 text-center">Stamps</th>
-                                <th className="py-2 px-3 text-right">Amount</th>
+                                <th className="py-2 px-3">{t('memberCol')}</th>
+                                <th className="py-2 px-2 text-center">{t('stamps')}</th>
+                                <th className="py-2 px-3 text-right">{t('amountCol')}</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 font-medium">
@@ -334,25 +359,37 @@ export default function Deposits() {
         )}
       </div>
 
-      {/* Floating Add Deposit Button - Fixed directly above bottom nav */}
+      {/* Floating Add Deposit (or Payout when paused at Cycle End) Button */}
       {!modalOpen && (
         <div className="fixed bottom-20 left-0 right-0 max-w-md mx-auto px-4 pointer-events-none z-20 flex justify-end">
-          <LoadingButton
-            type="button"
-            minLoaderMs={140}
-            onClick={() => {
-              if (members.length === 0) {
-                toast.error(t('noMembersWarning'));
-                return;
-              }
-              setModalOpen(true);
-              toast.success(`${t('addDeposit')} — ${t('modalOpened')}`);
-            }}
-            className="pointer-events-auto bg-emerald-800 hover:bg-emerald-900 active:scale-95 text-white px-4 py-3 rounded-full shadow-2xl flex items-center space-x-2 transition-all border border-emerald-600 cursor-pointer"
-          >
-            <Plus className="w-5 h-5" />
-            <span className="text-xs font-bold pr-1">{t('addDeposit')}</span>
-          </LoadingButton>
+          {cycleEndState.depositsPaused ? (
+            <LoadingButton
+              type="button"
+              minLoaderMs={140}
+              onClick={() => toast.info(t('payoutComingSoon'))}
+              className="pointer-events-auto bg-amber-600 hover:bg-amber-700 active:scale-95 text-white px-4 py-3 rounded-full shadow-2xl flex items-center space-x-2 transition-all border border-amber-400 cursor-pointer"
+            >
+              <Coins className="w-5 h-5" />
+              <span className="text-xs font-bold pr-1">{t('payout')}</span>
+            </LoadingButton>
+          ) : (
+            <LoadingButton
+              type="button"
+              minLoaderMs={140}
+              onClick={() => {
+                if (members.length === 0) {
+                  toast.error(t('noMembersWarning'));
+                  return;
+                }
+                setModalOpen(true);
+                toast.success(`${t('addDeposit')} — ${t('modalOpened')}`);
+              }}
+              className="pointer-events-auto bg-emerald-800 hover:bg-emerald-900 active:scale-95 text-white px-4 py-3 rounded-full shadow-2xl flex items-center space-x-2 transition-all border border-emerald-600 cursor-pointer"
+            >
+              <Plus className="w-5 h-5" />
+              <span className="text-xs font-bold pr-1">{t('addDeposit')}</span>
+            </LoadingButton>
+          )}
         </div>
       )}
 

@@ -43,10 +43,15 @@ describe('User API Business Routes', () => {
     expect(detailRes.json.data.idNo).toBe('AADH-8821-4091');
     expect(detailRes.json.data.overview).toEqual({
       totalSavings: 0,
+      totalStamps: 0,
       activeLoanPrincipal: 0,
       activeLoanCount: 0,
       totalLoanCount: 0,
+      totalLoan: 0,
+      totalRepaymentsPrincipal: 0,
+      totalRepaymentsInterest: 0,
       totalRepaid: 0,
+      currentBalance: 0,
     });
   });
 

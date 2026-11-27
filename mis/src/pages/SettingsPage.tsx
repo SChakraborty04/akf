@@ -607,7 +607,7 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <h4 className="text-xs font-semibold text-slate-200">Mandatory MIS Admin Approval</h4>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      When enabled, all loan disbursements and savings batches recorded in the field remain in "Pending Approval" state until an Admin approves them in the Finance screen.
+                      When enabled, loan disbursements and repayments recorded in the field remain in "Pending Approval" state until an Admin approves them in the Finance screen. Savings deposits are auto-approved.
                     </p>
                   </div>
                   <input

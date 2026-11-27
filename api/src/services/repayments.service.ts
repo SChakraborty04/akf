@@ -14,6 +14,7 @@ import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import type { WriteCtx } from './deposits.service';
 import { getCurrentCycle, getGroupRow } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
+import { applyCycleDelta } from './cycle-totals.service';
 import { paidTotalsByLoan, totalsOf } from './loan-queries';
 
 export type RepaymentFilters = { from?: string; to?: string; memberId?: string; loanId?: string };
@@ -73,6 +74,8 @@ const selectCols = {
   amountPaid: repayments.amountPaid,
   interestDeducted: repayments.interestDeducted,
   principalDeducted: repayments.principalDeducted,
+  approvalStatus: repayments.approvalStatus,
+  approvedAt: repayments.approvedAt,
   createdAt: repayments.createdAt,
 };
 
@@ -143,6 +146,7 @@ export async function findRepaymentByClientId(db: Db, groupId: string, clientId:
 
 type Prepared = {
   loan: typeof loans.$inferSelect;
+  group: Awaited<ReturnType<typeof getGroupRow>>;
   memberName: string;
   date: string;
   stamps: { shapeId: string; code: string; name: string; value: number }[];
@@ -213,7 +217,7 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
   const details = calculateLoanDetails(loan, totals, date);
   const waterfall = processRepaymentWaterfall(details, amount);
 
-  return { loan, memberName: member?.name ?? 'Member', date, stamps, amount, details, waterfall };
+  return { loan, group, memberName: member?.name ?? 'Member', date, stamps, amount, details, waterfall };
 }
 
 /** Read-only "what would happen" for the repayment modal (unpaid interest, split, remaining principal). */
@@ -269,6 +273,7 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
       amountPaid: p.amount,
       interestDeducted: p.waterfall.interestDeducted,
       principalDeducted: p.waterfall.principalDeducted,
+      approvalStatus: p.group.approvalRequired ? 'pending' : 'approved',
       createdBy: ctx.userId,
     })
     .returning();
@@ -293,6 +298,33 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
       description: `Loan Repayment - ${p.memberName} (Int: ₹${p.waterfall.interestDeducted}, Prin: ₹${p.waterfall.principalDeducted})`,
     },
   ]);
+
+  if (!p.loan.cycleId || p.loan.cycleId === repayment.cycleId) {
+    await applyCycleDelta(tx, ctx.groupId, repayment.cycleId, [
+      {
+        memberId: p.loan.memberId,
+        repaymentsPrincipal: p.waterfall.principalDeducted,
+        repaymentsInterest: p.waterfall.interestDeducted,
+        outstanding: -p.waterfall.principalDeducted,
+        cycleBalance: p.amount,
+      },
+    ]);
+  } else {
+    await applyCycleDelta(tx, ctx.groupId, repayment.cycleId, [
+      {
+        memberId: p.loan.memberId,
+        repaymentsPrincipal: p.waterfall.principalDeducted,
+        repaymentsInterest: p.waterfall.interestDeducted,
+        cycleBalance: p.amount,
+      },
+    ]);
+    await applyCycleDelta(tx, ctx.groupId, p.loan.cycleId, [
+      {
+        memberId: p.loan.memberId,
+        outstanding: -p.waterfall.principalDeducted,
+      },
+    ]);
+  }
 
   return { repayment: await getRepayment(tx, ctx.groupId, repayment.id), created: true };
 }

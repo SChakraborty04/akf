@@ -2,16 +2,15 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Building2,
-  CheckCircle2,
   Eye,
   EyeOff,
   Lock,
   ShieldCheck,
-  Sparkles,
   User,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { BrandLogo } from '../components/BrandLogo';
+import shgMeetingBg from '../assets/shg-meeting-bg.jpg';
 import type { MISUser } from '../types';
 
 interface LoginPageProps {
@@ -39,9 +38,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     try {
       const result = await api.login(username.trim(), password);
       onLoginSuccess(result.user);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setErrorMessage(
-        err?.message || 'Authentication failed. Please verify your username and password.'
+        err instanceof Error
+          ? err.message
+          : 'Authentication failed. Please verify your username and password.'
       );
     } finally {
       setIsLoading(false);
@@ -50,30 +51,39 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4 sm:p-6 relative overflow-hidden select-none">
-      {/* Background Ambience / Glows */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none"></div>
-      <div className="absolute bottom-1/4 left-1/3 w-80 h-80 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none"></div>
+      {/* Background SHG Group Meeting Photography & Atmospheric Overlay */}
+      <div className="absolute inset-0 pointer-events-none">
+        <img
+          src={shgMeetingBg}
+          alt=""
+          aria-hidden="true"
+          className="w-full h-full object-cover object-center scale-105 opacity-45"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-slate-950/75 via-slate-950/60 to-slate-950/85" />
+        <div className="absolute inset-0 bg-radial from-transparent via-slate-950/35 to-slate-950/80" />
+      </div>
 
       {/* Main Login Card */}
       <div className="w-full max-w-md relative z-10">
         {/* Brand & Badge Header */}
         <div className="text-center mb-6">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-tr from-emerald-500 to-teal-400 text-white shadow-xl shadow-emerald-500/20 mb-3 border border-emerald-400/30">
-            <Sparkles className="w-7 h-7" />
-          </div>
+          <BrandLogo
+            size="lg"
+            className="mx-auto mb-3 shadow-xl shadow-emerald-950/40 border-white/80"
+          />
           <div className="flex items-center justify-center gap-2 mb-1">
-            <span className="text-2xl font-black text-white tracking-tight">SHG+</span>
-            <span className="text-xs font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-md border border-emerald-500/30">
+            <span className="text-2xl font-black text-white tracking-tight drop-shadow-sm">SHG+</span>
+            <span className="text-xs font-bold uppercase tracking-wider bg-emerald-500/25 text-emerald-300 px-2 py-0.5 rounded-md border border-emerald-400/40 backdrop-blur-xs">
               Admin MIS
             </span>
           </div>
-          <p className="text-xs text-slate-400 max-w-xs mx-auto">
+          <p className="text-xs text-slate-200 max-w-xs mx-auto drop-shadow-xs">
             Centralized Management Information System & Financial Ledger Engine
           </p>
         </div>
 
         {/* Card Body */}
-        <div className="bg-slate-900/90 backdrop-blur-xl border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl relative">
+        <div className="bg-slate-900/85 backdrop-blur-xl border border-slate-700/80 rounded-3xl p-6 sm:p-8 shadow-2xl relative">
           <div className="flex items-center justify-between pb-4 mb-4 border-b border-slate-800">
             <div>
               <h2 className="text-base font-bold text-white tracking-tight">Sign In to Admin Portal</h2>
@@ -181,16 +191,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </form>
         </div>
 
-        {/* Security & System Footnotes */}
-        <div className="mt-6 flex items-center justify-center gap-6 text-[11px] text-slate-500">
-          <div className="flex items-center gap-1.5">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-            <span>256-Bit TLS Encrypted</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Building2 className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Multi-SHG Hierarchy</span>
-          </div>
+        {/* Version Footnote */}
+        <div className="mt-6 flex items-center justify-center text-[11px] text-slate-300 drop-shadow-xs">
+          <span>Version 1.0.0.1</span>
         </div>
       </div>
     </div>

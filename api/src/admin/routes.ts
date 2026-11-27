@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
-import { count, desc, eq, sql } from 'drizzle-orm';
-import { deposits, groups, loans, members } from '../db/schema';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
+import { cycles, deposits, groups, loans, members, repayments } from '../db/schema';
 import type { AppEnv } from '../env';
 import { created, ok } from '../lib/http';
 import { AppError, unauthorized, unprocessable } from '../lib/errors';
 import { requireAdmin, requireAuth } from '../middleware/auth';
-import { changePassword, login } from '../services/auth.service';
+import { changePassword, login, logout, refresh } from '../services/auth.service';
 import {
   addMemberToGroup,
   bulkImportMembers,
@@ -92,6 +92,38 @@ adminRoutes.post('/auth/login', async (c) => {
   return ok(c, result.session);
 });
 
+/**
+ * Admin refresh token rotation endpoint.
+ */
+adminRoutes.post('/auth/refresh', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body.refreshToken !== 'string' || body.refreshToken.length < 20) {
+    throw unprocessable('Valid refreshToken is required', 'INVALID_REFRESH_TOKEN');
+  }
+
+  const secret = c.env.JWT_SECRET || 'lakshi-shg-super-secure-dev-jwt-secret-key-32chars';
+  const result = await c.var.tx((tx) =>
+    refresh(tx, secret, body.refreshToken, c.req.header('User-Agent') ?? null),
+  );
+
+  if (!result.ok) {
+    throw unauthorized('Refresh token is invalid or expired. Please sign in again', 'INVALID_REFRESH_TOKEN');
+  }
+
+  return ok(c, result.session);
+});
+
+/**
+ * Admin logout endpoint (idempotent refresh-token revocation).
+ */
+adminRoutes.post('/auth/logout', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (body && typeof body.refreshToken === 'string' && body.refreshToken.length > 0) {
+    await logout(c.var.db, body.refreshToken);
+  }
+  return ok(c, { loggedOut: true });
+});
+
 /* -------------------------------------------------------------------------- */
 /* Authenticated Admin Routes                                                 */
 /* -------------------------------------------------------------------------- */
@@ -124,70 +156,114 @@ adminRoutes.post('/auth/change-password', async (c) => {
   return ok(c, { passwordChanged: true });
 });
 
+async function buildAdminDashboard(db: AppEnv['Variables']['db']) {
+  const [[groupStats], [memberStats], [cycleStats], [loanStats], [repaymentStats], districtDistribution] =
+    await Promise.all([
+      db
+        .select({ totalGroups: count() })
+        .from(groups)
+        .where(eq(groups.isActive, true)),
+      db
+        .select({ totalMembers: count() })
+        .from(members)
+        .where(eq(members.isActive, true)),
+      db
+        .select({
+          totalSavingsCollected: sql<number>`coalesce(sum(${cycles.totalDeposit}), 0)::int`,
+          totalStamps: sql<number>`coalesce(sum(${cycles.totalStamps}), 0)::int`,
+          totalActivePortfolio: sql<number>`coalesce(sum(${cycles.totalOutstanding}), 0)::int`,
+          activeLoansCount: sql<number>`coalesce(sum(${cycles.totalNumberOfLoans}), 0)::int`,
+          totalLoansDisbursed: sql<number>`coalesce(sum(${cycles.totalLoan}), 0)::int`,
+          totalRepaymentsPrincipal: sql<number>`coalesce(sum(${cycles.totalRepaymentsPrincipal}), 0)::int`,
+          totalRepaymentsInterest: sql<number>`coalesce(sum(${cycles.totalRepaymentsInterest}), 0)::int`,
+          totalCashInBox: sql<number>`coalesce(sum(${cycles.currentBalance}), 0)::int`,
+        })
+        .from(cycles)
+        .innerJoin(groups, eq(groups.id, cycles.groupId))
+        .where(and(eq(groups.isActive, true), eq(cycles.isCurrent, true))),
+      db
+        .select({
+          pendingCount: sql<number>`coalesce(sum(case when ${loans.approvalStatus} = 'pending' then 1 else 0 end), 0)::int`,
+          pendingAmount: sql<number>`coalesce(sum(case when ${loans.approvalStatus} = 'pending' then ${loans.principalAmount} else 0 end), 0)::int`,
+        })
+        .from(loans),
+      db
+        .select({
+          pendingCount: sql<number>`coalesce(sum(case when ${repayments.approvalStatus} = 'pending' then 1 else 0 end), 0)::int`,
+          pendingAmount: sql<number>`coalesce(sum(case when ${repayments.approvalStatus} = 'pending' then ${repayments.amountPaid} else 0 end), 0)::int`,
+        })
+        .from(repayments),
+      db
+        .select({
+          district: groups.district,
+          groupCount: count(),
+        })
+        .from(groups)
+        .where(eq(groups.isActive, true))
+        .groupBy(groups.district)
+        .orderBy(desc(count())),
+    ]);
+
+  return {
+    kpis: {
+      totalGroups: groupStats.totalGroups,
+      totalMembers: memberStats.totalMembers,
+      totalActivePortfolio: cycleStats?.totalActivePortfolio ?? 0,
+      activeLoansCount: cycleStats?.activeLoansCount ?? 0,
+      totalSavingsCollected: cycleStats?.totalSavingsCollected ?? 0,
+      totalStamps: cycleStats?.totalStamps ?? 0,
+      totalLoansDisbursed: cycleStats?.totalLoansDisbursed ?? 0,
+      totalRepaymentsPrincipal: cycleStats?.totalRepaymentsPrincipal ?? 0,
+      totalRepaymentsInterest: cycleStats?.totalRepaymentsInterest ?? 0,
+      totalCashInBox: cycleStats?.totalCashInBox ?? 0,
+      pendingApprovals: {
+        totalCount: loanStats.pendingCount + repaymentStats.pendingCount,
+        totalAmount: loanStats.pendingAmount + repaymentStats.pendingAmount,
+        depositsCount: 0,
+        loansCount: loanStats.pendingCount,
+        repaymentsCount: repaymentStats.pendingCount,
+      },
+    },
+    districtDistribution,
+  };
+}
+
+function resolveAccessibleGroupIds(auth: AppEnv['Variables']['auth']) {
+  if (auth.role === 'shg' || auth.role === 'operator') {
+    return auth.groupId ? [auth.groupId] : [];
+  }
+  if (auth.role === 'do' && auth.assignedGroupIds && auth.assignedGroupIds.length > 0) {
+    return auth.assignedGroupIds;
+  }
+  return undefined;
+}
+
+/**
+ * Combined initial MIS bootstrap endpoint: fetches dashboard KPIs, SHG list, and
+ * cascading location hierarchy in one parallel batch over a single HTTP call.
+ */
+adminRoutes.get('/bootstrap', async (c) => {
+  const db = c.var.db;
+  const accessibleGroupIds = resolveAccessibleGroupIds(c.var.auth);
+
+  const [dashboard, groupsList, locations] = await Promise.all([
+    buildAdminDashboard(db),
+    listAdminGroups(db, { accessibleGroupIds }),
+    listLocations(db),
+  ]);
+
+  return ok(c, {
+    dashboard,
+    groups: groupsList,
+    locations,
+  });
+});
+
 /**
  * Home / Dashboard KPI Metrics
  */
 adminRoutes.get('/dashboard', async (c) => {
-  const db = c.var.db;
-
-  const [groupStats] = await db
-    .select({
-      totalGroups: count(),
-    })
-    .from(groups)
-    .where(eq(groups.isActive, true));
-
-  const [memberStats] = await db
-    .select({
-      totalMembers: count(),
-    })
-    .from(members)
-    .where(eq(members.isActive, true));
-
-  const [depositStats] = await db
-    .select({
-      totalAmount: sql<number>`coalesce(sum(${deposits.totalAmount}), 0)::int`,
-      pendingCount: sql<number>`coalesce(sum(case when ${deposits.approvalStatus} = 'pending' then 1 else 0 end), 0)::int`,
-      pendingAmount: sql<number>`coalesce(sum(case when ${deposits.approvalStatus} = 'pending' then ${deposits.totalAmount} else 0 end), 0)::int`,
-    })
-    .from(deposits);
-
-  const [loanStats] = await db
-    .select({
-      totalPrincipal: sql<number>`coalesce(sum(case when ${loans.status} = 'active' and ${loans.approvalStatus} = 'approved' then ${loans.principalAmount} else 0 end), 0)::int`,
-      activeLoansCount: sql<number>`coalesce(sum(case when ${loans.status} = 'active' and ${loans.approvalStatus} = 'approved' then 1 else 0 end), 0)::int`,
-      pendingCount: sql<number>`coalesce(sum(case when ${loans.approvalStatus} = 'pending' then 1 else 0 end), 0)::int`,
-      pendingAmount: sql<number>`coalesce(sum(case when ${loans.approvalStatus} = 'pending' then ${loans.principalAmount} else 0 end), 0)::int`,
-    })
-    .from(loans);
-
-  // Regional breakdown by District
-  const districtDistribution = await db
-    .select({
-      district: groups.district,
-      groupCount: count(),
-    })
-    .from(groups)
-    .where(eq(groups.isActive, true))
-    .groupBy(groups.district)
-    .orderBy(desc(count()));
-
-  return ok(c, {
-    kpis: {
-      totalGroups: groupStats.totalGroups,
-      totalMembers: memberStats.totalMembers,
-      totalActivePortfolio: loanStats.totalPrincipal,
-      activeLoansCount: loanStats.activeLoansCount,
-      totalSavingsCollected: depositStats.totalAmount,
-      pendingApprovals: {
-        totalCount: depositStats.pendingCount + loanStats.pendingCount,
-        totalAmount: depositStats.pendingAmount + loanStats.pendingAmount,
-        depositsCount: depositStats.pendingCount,
-        loansCount: loanStats.pendingCount,
-      },
-    },
-    districtDistribution,
-  });
+  return ok(c, await buildAdminDashboard(c.var.db));
 });
 
 /**
@@ -203,7 +279,7 @@ adminRoutes.get('/locations', async (c) => {
  * SHG List - Search by State / District / Block / Panchayat
  */
 adminRoutes.get('/groups', async (c) => {
-  const { state, district, block, panchayat, search, isActive } = c.req.query();
+  const { state, district, block, panchayat, village, search, isActive } = c.req.query();
   const auth = c.var.auth;
   let accessibleGroupIds: string[] | undefined = undefined;
   if (auth.role === 'shg' || auth.role === 'operator') {
@@ -217,6 +293,7 @@ adminRoutes.get('/groups', async (c) => {
     district,
     block,
     panchayat,
+    village,
     search,
     isActive: isActive !== undefined ? isActive === 'true' : undefined,
     accessibleGroupIds,
@@ -243,13 +320,15 @@ adminRoutes.post('/master/shg', async (c) => {
   }
 
   // Support both nested structure ({ group, operator, cycle }) and flat structure
-  const body = (rawBody.group || rawBody.operator)
+  const body = (rawBody.group || rawBody.operator || rawBody.cycle)
     ? {
         ...rawBody.group,
         operatorUsername: rawBody.operator?.username ?? rawBody.operatorUsername,
         operatorPassword: rawBody.operator?.password ?? rawBody.operatorPassword,
         operatorFullName: rawBody.operator?.fullName ?? rawBody.operatorFullName,
         cycleNo: rawBody.cycle?.cycleNo ?? rawBody.cycleNo,
+        startDate: rawBody.cycle?.startDate ?? rawBody.startDate ?? rawBody.group?.startDate ?? rawBody.cycleStart,
+        endDate: rawBody.cycle?.endDate ?? rawBody.endDate,
         durationWeeks: rawBody.cycle?.durationWeeks ?? rawBody.durationWeeks,
       }
     : rawBody;
@@ -259,6 +338,15 @@ adminRoutes.post('/master/shg', async (c) => {
   const district = typeof body.district === 'string' && body.district.trim() ? body.district.trim() : 'Patna';
   const block = typeof body.block === 'string' && body.block.trim() ? body.block.trim() : 'Phulwari Sharif';
   const panchayat = typeof body.panchayat === 'string' && body.panchayat.trim() ? body.panchayat.trim() : 'Rampur';
+  const village = typeof body.village === 'string' && body.village.trim() ? body.village.trim() : undefined;
+  const tola = typeof body.tola === 'string' && body.tola.trim() ? body.tola.trim() : undefined;
+  const startDate =
+    typeof body.startDate === 'string' && body.startDate.trim() ? body.startDate.trim() : undefined;
+  if (startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+    throw unprocessable('Cycle startDate must be in YYYY-MM-DD format', 'INVALID_DATE');
+  }
+  const rawMaxLoan = Number(body.maxLoanAmount);
+  const maxLoanAmount = Number.isFinite(rawMaxLoan) && rawMaxLoan > 0 ? Math.round(rawMaxLoan) : undefined;
   const operatorUsername = typeof body.operatorUsername === 'string' ? body.operatorUsername.trim() : '';
   const operatorPassword = typeof body.operatorPassword === 'string' ? body.operatorPassword.trim() : '';
 
@@ -273,6 +361,10 @@ adminRoutes.post('/master/shg', async (c) => {
     district,
     block,
     panchayat,
+    village,
+    tola,
+    startDate,
+    maxLoanAmount,
     operatorUsername: operatorUsername || undefined,
     operatorPassword: operatorPassword || undefined,
     operatorFullName: typeof body.operatorFullName === 'string' && body.operatorFullName.trim() ? body.operatorFullName.trim() : undefined,
@@ -476,7 +568,7 @@ adminRoutes.patch('/finance/edit-member-weekly', async (c) => {
 adminRoutes.post('/finance/approve', async (c) => {
   const body = await c.req.json().catch(() => null);
   if (!body || !body.type || !body.id || !body.action) {
-    throw unprocessable('type (deposit|loan), id, and action (approve|reject) are required', 'MISSING_FIELDS');
+    throw unprocessable('type (deposit|loan|repayment), id, and action (approve|reject) are required', 'MISSING_FIELDS');
   }
 
   const result = await c.var.tx((tx) =>
@@ -490,10 +582,10 @@ adminRoutes.post('/finance/approve', async (c) => {
 });
 
 /**
- * Edit a pending transaction (deposit or loan)
+ * Edit a pending transaction (deposit, loan, or repayment)
  */
 adminRoutes.patch('/finance/transactions/:type/:id', async (c) => {
-  const type = c.req.param('type') as 'deposit' | 'loan';
+  const type = c.req.param('type') as 'deposit' | 'loan' | 'repayment';
   const id = c.req.param('id');
   const body = await c.req.json().catch(() => ({}));
 

@@ -84,7 +84,7 @@ export function createApp(deps: AppDeps = {}) {
         // Allow any other valid origin so mobile WebView packaging never gets blocked by CORS
         return origin;
       },
-      allowHeaders: ['Authorization', 'Content-Type', 'X-Requested-With', 'Accept'],
+      allowHeaders: ['Authorization', 'Content-Type', 'X-Requested-With', 'Accept', 'X-Group-Id'],
       allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
       credentials: true,
       maxAge: 86400,

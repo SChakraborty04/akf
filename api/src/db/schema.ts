@@ -68,6 +68,7 @@ export const groups = pgTable(
     block: text('block').default('Phulwari Sharif').notNull(),
     panchayat: text('panchayat').default('Rampur').notNull(),
     village: text('village').default('Rampur'),
+    tola: text('tola'),
     /** Value of one savings stamp in rupees (PWA: groupProfile.stampValue). */
     stampValue: integer('stamp_value').default(50).notNull(),
     /** Max savings stamps one member can buy per meeting (PWA: dropdown 0-5). */
@@ -112,6 +113,14 @@ export const cycles = pgTable(
     endDate: date('end_date', { mode: 'string' }).notNull(),
     durationWeeks: integer('duration_weeks').notNull(),
     isCurrent: boolean('is_current').default(false).notNull(),
+    totalDeposit: integer('total_deposit').default(0).notNull(),
+    totalStamps: integer('total_stamps').default(0).notNull(),
+    totalNumberOfLoans: integer('total_number_of_loans').default(0).notNull(),
+    totalLoan: integer('total_loan').default(0).notNull(),
+    totalOutstanding: integer('total_outstanding').default(0).notNull(),
+    totalRepaymentsPrincipal: integer('total_repayments_principal').default(0).notNull(),
+    totalRepaymentsInterest: integer('total_repayments_interest').default(0).notNull(),
+    currentBalance: integer('current_balance').default(0).notNull(),
     createdAt: createdAt(),
   },
   (t) => [
@@ -119,6 +128,38 @@ export const cycles = pgTable(
     // At most one current cycle per group.
     uniqueIndex('cycles_one_current_per_group_uq').on(t.groupId).where(sql`${t.isCurrent}`),
     check('cycles_dates_ordered', sql`${t.endDate} >= ${t.startDate}`),
+  ],
+);
+
+/** Per-member collective financial summary within a savings/lending cycle. */
+export const memberCycle = pgTable(
+  'member_cycle',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    cycleId: uuid('cycle_id')
+      .notNull()
+      .references(() => cycles.id, { onDelete: 'cascade' }),
+    memberId: uuid('member_id')
+      .notNull()
+      .references(() => members.id, { onDelete: 'cascade' }),
+    totalDeposit: integer('total_deposit').default(0).notNull(),
+    totalStamps: integer('total_stamps').default(0).notNull(),
+    totalNumberOfLoans: integer('total_number_of_loans').default(0).notNull(),
+    totalLoan: integer('total_loan').default(0).notNull(),
+    totalOutstanding: integer('total_outstanding').default(0).notNull(),
+    totalRepaymentsPrincipal: integer('total_repayments_principal').default(0).notNull(),
+    totalRepaymentsInterest: integer('total_repayments_interest').default(0).notNull(),
+    currentBalance: integer('current_balance').default(0).notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('member_cycle_cycle_member_uq').on(t.cycleId, t.memberId),
+    index('member_cycle_group_cycle_idx').on(t.groupId, t.cycleId),
+    index('member_cycle_member_idx').on(t.memberId),
   ],
 );
 

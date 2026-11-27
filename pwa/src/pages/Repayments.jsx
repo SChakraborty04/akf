@@ -7,7 +7,7 @@ import { formatCurrency, formatDate } from '../utils/formatters';
 import { groupItemsByWeek } from '../utils/dates';
 import DateRangeFilter from '../components/DateRangeFilter';
 import QuickActionModal from '../components/QuickActionModal';
-import ShapeIcon, { getShapeMeta } from '../components/ShapeIcon';
+import ShapeIcon, { getShapeMeta, getLocalizedShapeName } from '../components/ShapeIcon';
 import LoadingButton from '../components/LoadingButton';
 import WeeklyVisualization from '../components/WeeklyVisualization';
 import WeekSectionHeader from '../components/WeekSectionHeader';
@@ -65,10 +65,18 @@ export default function Repayments() {
     ? visibleWeeks.flatMap((w) => w.items)
     : filteredRepayments;
 
-  const totalFilteredRepayments = visibleRepayments.reduce(
-    (sum, r) => sum + Number(r.amountPaid || 0),
-    0
-  );
+  const hasNarrowFilter = Boolean(startDate || endDate || selectedWeekKey);
+  const selectedMemberObj = selectedMemberFilter
+    ? members.find((m) => m.id === selectedMemberFilter)
+    : null;
+  const totalFilteredRepayments = !hasNarrowFilter
+    ? selectedMemberObj?.cycleStats
+      ? Number(selectedMemberObj.cycleStats.totalRepaid ?? 0)
+      : !selectedMemberFilter && groupProfile?.cycle
+        ? Number(groupProfile.cycle.totalRepaymentsPrincipal ?? 0) +
+          Number(groupProfile.cycle.totalRepaymentsInterest ?? 0)
+        : visibleRepayments.reduce((sum, r) => sum + Number(r.amountPaid || 0), 0)
+    : visibleRepayments.reduce((sum, r) => sum + Number(r.amountPaid || 0), 0);
 
   return (
     <div className="space-y-4 animate-fadeIn pb-28">
@@ -76,7 +84,7 @@ export default function Repayments() {
       <div className="bg-cyan-800 text-white p-4 rounded-2xl shadow-sm flex items-center justify-between">
         <div>
           <h1 className="font-extrabold text-base">{t('repaymentsTitle')}</h1>
-          <p className="text-xs text-cyan-200 mt-0.5">Waterfall: Interest First, then Principal</p>
+          <p className="text-xs text-cyan-200 mt-0.5">{t('repaymentWaterfallSubtitle')}</p>
         </div>
         <div className="bg-cyan-700 p-2.5 rounded-xl text-cyan-200">
           <RotateCcw className="w-6 h-6" />
@@ -130,7 +138,7 @@ export default function Repayments() {
             spinnerClassName="w-3 h-3"
             className="text-[10px] text-slate-400 hover:text-slate-700 font-bold px-1.5 py-1 flex items-center space-x-1 cursor-pointer shrink-0"
           >
-            <span>Clear</span>
+            <span>{t('clearBtn')}</span>
           </LoadingButton>
         )}
       </div>
@@ -147,7 +155,7 @@ export default function Repayments() {
           <span className="text-xs font-bold text-cyan-900 block">{t('totalRepayments')}:</span>
           {selectedMemberFilter && (
             <span className="text-[10px] text-cyan-700 font-medium block truncate">
-              Member: {members.find((m) => m.id === selectedMemberFilter)?.name}
+              {t('memberFilterSub')}: {members.find((m) => m.id === selectedMemberFilter)?.name}
             </span>
           )}
         </div>
@@ -191,8 +199,8 @@ export default function Repayments() {
 
               {week.items.map((rep) => {
                 const loan = loans.find((l) => l.id === rep.loanId);
-                const loanDetails = loan ? calculateLoanDetails(loan, repayments) : null;
-                const resolvedMemberName = rep.memberName || loan?.memberName || 'Member';
+                const loanDetails = loan ? calculateLoanDetails(loan, repayments, undefined, language) : null;
+                const resolvedMemberName = rep.memberName || loan?.memberName || t('defaultMemberLabel');
                 const hasStamps = Array.isArray(rep.stamps) && rep.stamps.length > 0;
 
                 return (
@@ -212,7 +220,7 @@ export default function Repayments() {
                           </div>
                           <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-slate-400 font-medium mt-0.5">
                             <span className="font-mono text-slate-500">
-                              Loan #{rep.loanId?.slice(-4) || 'N/A'}
+                              {t('loanNumberPrefix')}{rep.loanId?.slice(-4) || 'N/A'}
                             </span>
                             <span>•</span>
                             <div className="flex items-center space-x-1">
@@ -232,15 +240,16 @@ export default function Repayments() {
                       <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
                         {rep.stamps.map((st, idx) => {
                           const meta = getShapeMeta(st.shape);
+                          const shapeName = getLocalizedShapeName(st.shape, t);
                           return (
                             <span
                               key={idx}
                               className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold ${meta.bgColor} ${meta.borderColor} ${meta.textColor}`}
-                              title={`${meta.name} (2%): ${formatCurrency(st.value)}`}
+                              title={`${shapeName} (2%): ${formatCurrency(st.value)}`}
                             >
                               <ShapeIcon shape={st.shape} className="w-3 h-3" />
                               <span>
-                                {meta.name} ({formatCurrency(st.value)})
+                                {shapeName} ({formatCurrency(st.value)})
                               </span>
                             </span>
                           );

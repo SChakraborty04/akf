@@ -109,19 +109,97 @@ export function getMeetingDayLabel(meetingDay, language = 'en') {
 }
 
 /**
+ * Builds a Set of week-start ('YYYY-MM-DD' Monday) keys that already have a
+ * non-rejected deposit recorded. Used to enforce 1 deposit meeting per week.
+ */
+export function getDepositedWeekKeySet(deposits = []) {
+  const set = new Set();
+  for (const d of deposits || []) {
+    if (!d?.date || d.approvalStatus === 'rejected') continue;
+    set.add(getMondayOfWeekYMD(d.date));
+  }
+  return set;
+}
+
+/**
+ * Checks whether a YYYY-MM-DD date falls within the Mon-Sun week of cycleEnd.
+ */
+export function getCycleEndWeekBounds(cycleEnd) {
+  if (!parseYMD(cycleEnd)) return null;
+  const weekStartYMD = getMondayOfWeekYMD(cycleEnd);
+  return { weekStartYMD, weekEndYMD: addDaysYMD(weekStartYMD, 6) };
+}
+
+/**
+ * Computes live cycle-end week and deposit-pause state from API cycle flags or local deposits.
+ */
+export function getCycleEndState(groupProfile, deposits = [], todayYMD = getLocalTodayYMD()) {
+  const cycle = groupProfile?.cycle;
+  const cycleEnd = cycle?.endDate || groupProfile?.cycleEnd || null;
+  const endWeek = getCycleEndWeekBounds(cycleEnd);
+
+  const hasCycleEndDepositLocal = Boolean(
+    endWeek &&
+      (deposits || []).some(
+        (d) =>
+          d?.date &&
+          d.approvalStatus !== 'rejected' &&
+          d.date >= endWeek.weekStartYMD &&
+          d.date <= endWeek.weekEndYMD,
+      ),
+  );
+  const hasCycleEndDeposit = Boolean(cycle?.hasCycleEndDeposit || hasCycleEndDepositLocal);
+  const isCycleEndWeek = Boolean(
+    cycle?.isCycleEndWeek ||
+      (endWeek && todayYMD >= endWeek.weekStartYMD && todayYMD <= endWeek.weekEndYMD),
+  );
+  const depositsPaused = Boolean(
+    cycle?.depositsPaused ||
+      (endWeek && todayYMD >= endWeek.weekStartYMD && hasCycleEndDeposit),
+  );
+
+  return {
+    cycleEnd,
+    endWeekStart: endWeek?.weekStartYMD ?? null,
+    endWeekEnd: endWeek?.weekEndYMD ?? null,
+    isCycleEndWeek,
+    hasCycleEndDeposit,
+    depositsPaused,
+  };
+}
+
+/**
  * Validates whether `ymd` is allowed for recording a transaction:
  * 1. Must be a valid 'YYYY-MM-DD' date
  * 2. Must not be in the future (ymd <= todayYMD)
- * 3. If SHG has a specific meetingDay weekday, must fall on that weekday
+ * 3. Flexible weekly meeting: any non-future day in the week is open if a holiday/postponement
+ *    moved the meeting away from the usual weekday.
+ * 4. For deposit mode: enforces at most ONE deposit per calendar week (Mon-Sun),
+ *    and blocks all deposits once the cycle-end week deposit has been submitted.
  */
-export function isDateAllowedForMeeting(ymd, meetingDay, todayYMD = getLocalTodayYMD()) {
+export function isDateAllowedForMeeting(
+  ymd,
+  meetingDay,
+  todayYMD = getLocalTodayYMD(),
+  options = {},
+) {
+  const {
+    mode = 'deposit',
+    depositedWeeks = null,
+    depositsPaused = false,
+  } = options;
+
   const dt = parseYMD(ymd);
   if (!dt) return { allowed: false, reason: 'invalid' };
   if (ymd > todayYMD) return { allowed: false, reason: 'future' };
 
-  const targetWeekday = parseMeetingWeekday(meetingDay);
-  if (targetWeekday !== null && dt.getDay() !== targetWeekday) {
-    return { allowed: false, reason: 'notMeetingDay', targetWeekday };
+  if (mode === 'deposit') {
+    if (depositsPaused) {
+      return { allowed: false, reason: 'depositsPaused' };
+    }
+    if (depositedWeeks && depositedWeeks.has(getMondayOfWeekYMD(ymd))) {
+      return { allowed: false, reason: 'weekAlreadyDeposited' };
+    }
   }
 
   return { allowed: true };
@@ -129,18 +207,37 @@ export function isDateAllowedForMeeting(ymd, meetingDay, todayYMD = getLocalToda
 
 /**
  * Returns the most recent allowed meeting date <= todayYMD.
+ * Prefers today's date when the current week is open for deposits, or the scheduled
+ * meeting day / today when recording loans/repayments.
  */
-export function getLatestAllowedMeetingDate(meetingDay, todayYMD = getLocalTodayYMD()) {
-  const todayDt = parseYMD(todayYMD) || new Date();
-  const targetWeekday = parseMeetingWeekday(meetingDay);
+export function getLatestAllowedMeetingDate(
+  meetingDay,
+  todayYMD = getLocalTodayYMD(),
+  options = {},
+) {
+  const { mode = 'deposit', depositedWeeks = null } = options;
+  const currentWeekStart = getMondayOfWeekYMD(todayYMD);
 
-  if (targetWeekday === null) {
-    return getLocalTodayYMD(todayDt);
+  // If current week doesn't already have a deposit (or not deposit mode), default to today
+  // so postponed meetings within the current week can be entered right away.
+  if (mode !== 'deposit' || !depositedWeeks || !depositedWeeks.has(currentWeekStart)) {
+    return todayYMD;
   }
 
-  const diff = (todayDt.getDay() - targetWeekday + 7) % 7;
-  const latest = new Date(todayDt.getFullYear(), todayDt.getMonth(), todayDt.getDate() - diff);
-  return getLocalTodayYMD(latest);
+  // Otherwise step back week-by-week to find the latest un-deposited week's meeting day (max 12 weeks)
+  const targetWeekday = parseMeetingWeekday(meetingDay);
+  for (let w = 1; w <= 12; w++) {
+    const wkMon = addDaysYMD(currentWeekStart, -w * 7);
+    if (!depositedWeeks.has(wkMon)) {
+      if (targetWeekday !== null) {
+        const offset = (targetWeekday - 1 + 7) % 7;
+        const candidate = addDaysYMD(wkMon, offset);
+        if (candidate <= todayYMD) return candidate;
+      }
+      return wkMon;
+    }
+  }
+  return todayYMD;
 }
 
 /**

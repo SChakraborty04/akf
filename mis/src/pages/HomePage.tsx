@@ -39,8 +39,9 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
                 Action Required: {kpis.pendingApprovals.totalCount} Transactions Pending Approval
               </h2>
               <p className="text-xs text-amber-800 mt-0.5">
-                {kpis.pendingApprovals.depositsCount} meeting deposits and {kpis.pendingApprovals.loansCount} loan
-                disbursements awaiting verification totaling {formatRupees(kpis.pendingApprovals.totalAmount)}.
+                {kpis.pendingApprovals.loansCount} loan disbursements and{' '}
+                {kpis.pendingApprovals.repaymentsCount ?? 0} repayments awaiting verification totaling{' '}
+                {formatRupees(kpis.pendingApprovals.totalAmount)}.
               </p>
             </div>
           </div>
@@ -69,7 +70,9 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
             <span className="text-xs text-emerald-600 font-medium">Active Groups</span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
-            <span>Operating in 2 Districts</span>
+            <span>
+              Operating in {districtDistribution.length} {districtDistribution.length === 1 ? 'District' : 'Districts'}
+            </span>
             <button
               onClick={() => onNavigate('shg-list')}
               className="text-emerald-700 font-semibold hover:underline flex items-center gap-0.5"
@@ -92,7 +95,7 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
             <span className="text-xs text-blue-600 font-medium">Rural Women</span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
-            <span>100% KYC Verified</span>
+            <span>Cycle Member Ledger Active</span>
             <button
               onClick={() => onNavigate('master')}
               className="text-blue-700 font-semibold hover:underline flex items-center gap-0.5"
@@ -105,7 +108,7 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
         {/* Active Loan Portfolio */}
         <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-xs hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Active Loan Portfolio</span>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Loan Outstanding</span>
             <div className="p-2 rounded-xl bg-purple-50 text-purple-600 border border-purple-100">
               <TrendingUp className="w-5 h-5" />
             </div>
@@ -116,8 +119,10 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
             </span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
-            <span>{kpis.activeLoansCount} Disbursed Loans</span>
-            <span className="text-purple-700 font-semibold">2% Mo. Int.</span>
+            <span>{kpis.activeLoansCount} Total Loans</span>
+            <span className="text-purple-700 font-semibold">
+              Disbursed: {formatRupees(kpis.totalLoansDisbursed ?? 0)}
+            </span>
           </div>
         </div>
 
@@ -135,14 +140,48 @@ export const HomePage: React.FC<HomePageProps> = ({ kpis, districtDistribution, 
             </span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
-            <span>Passbook Verified</span>
-            <button
-              onClick={() => onNavigate('finance')}
-              className="text-teal-700 font-semibold hover:underline flex items-center gap-0.5"
-            >
-              Ledger Feed <ArrowUpRight className="w-3 h-3" />
-            </button>
+            <span>{(kpis.totalStamps ?? 0).toLocaleString('en-IN')} Stamps</span>
+            <span className="text-teal-700 font-semibold">
+              Cash in Box: {formatRupees(kpis.totalCashInBox ?? 0)}
+            </span>
           </div>
+        </div>
+      </div>
+
+      {/* Cycle Repayment & Cash Summary Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white rounded-2xl px-5 py-4 border border-slate-200/90 shadow-xs flex items-center justify-between">
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Repaid Principal</div>
+            <div className="text-xl font-extrabold text-slate-900 mt-1">
+              {formatRupees(kpis.totalRepaymentsPrincipal ?? 0)}
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200/70">
+            Principal
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl px-5 py-4 border border-slate-200/90 shadow-xs flex items-center justify-between">
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Repaid Interest</div>
+            <div className="text-xl font-extrabold text-slate-900 mt-1">
+              {formatRupees(kpis.totalRepaymentsInterest ?? 0)}
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-200/70">
+            Interest
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl px-5 py-4 border border-slate-200/90 shadow-xs flex items-center justify-between">
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Cash in Box (Total)</div>
+            <div className="text-xl font-extrabold text-cyan-800 mt-1">
+              {formatRupees(kpis.totalCashInBox ?? 0)}
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-cyan-50 text-cyan-800 text-xs font-bold border border-cyan-200/70">
+            Cycle Balance
+          </span>
         </div>
       </div>
 

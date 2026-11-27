@@ -21,7 +21,7 @@ export default function Login() {
   const handleToggleLanguage = () => {
     const nextLang = language === 'en' ? 'hi' : 'en';
     toggleLanguage();
-    toast.success(translations[nextLang]?.langSwitched || 'Language updated');
+    toast.success(translations[nextLang]?.langSwitched || t('langSwitched'));
   };
 
   const handleSubmit = async (e) => {
@@ -109,7 +109,7 @@ export default function Login() {
                 type="text"
                 required
                 autoComplete="username"
-                placeholder="Enter operator username (e.g. lakshigroup)"
+                placeholder={t('usernamePlaceholder')}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="w-full text-xs bg-slate-50 border border-slate-300 rounded-2xl pl-10 pr-3.5 py-2.5 font-semibold text-slate-900 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
@@ -127,7 +127,7 @@ export default function Login() {
                 type="password"
                 required
                 autoComplete="current-password"
-                placeholder="Enter operator password"
+                placeholder={t('passwordPlaceholder')}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full text-xs bg-slate-50 border border-slate-300 rounded-2xl pl-10 pr-3.5 py-2.5 font-semibold text-slate-900 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
@@ -138,7 +138,7 @@ export default function Login() {
           <LoadingButton
             type="submit"
             loading={loading}
-            loadingText="Logging in..."
+            loadingText={t('loggingIn')}
             spinnerClassName="w-4 h-4 text-white"
             className="w-full py-3 text-xs font-extrabold text-white bg-emerald-800 hover:bg-emerald-900 active:scale-98 rounded-2xl shadow-lg transition-all disabled:opacity-60 flex items-center justify-center space-x-2 cursor-pointer"
           >
@@ -147,7 +147,7 @@ export default function Login() {
         </form>
 
         <div className="text-center text-[11px] text-slate-400 font-medium">
-          Offline-First PWA • Version 1.0.0
+          {t('pwaFooterVersion')}
         </div>
       </div>
 

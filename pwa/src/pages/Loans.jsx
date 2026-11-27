@@ -7,7 +7,7 @@ import { formatCurrency, formatDate } from '../utils/formatters';
 import { groupItemsByWeek } from '../utils/dates';
 import DateRangeFilter from '../components/DateRangeFilter';
 import QuickActionModal from '../components/QuickActionModal';
-import ShapeIcon, { getShapeMeta } from '../components/ShapeIcon';
+import ShapeIcon, { getShapeMeta, getLocalizedShapeName } from '../components/ShapeIcon';
 import LoadingButton from '../components/LoadingButton';
 import WeeklyVisualization from '../components/WeeklyVisualization';
 import WeekSectionHeader from '../components/WeekSectionHeader';
@@ -62,11 +62,18 @@ export default function Loans() {
     ? visibleWeeks.flatMap((w) => w.items)
     : filteredLoans;
 
+  const hasNarrowFilter = Boolean(startDate || endDate || selectedWeekKey);
+  const selectedMemberObj = selectedMemberFilter
+    ? members.find((m) => m.id === selectedMemberFilter)
+    : null;
   const activeLoans = visibleLoans.filter((l) => l.status?.toLowerCase() === 'active');
-  const totalActivePrincipal = activeLoans.reduce(
-    (sum, l) => sum + Number(l.principalAmount || 0),
-    0
-  );
+  const totalActivePrincipal = !hasNarrowFilter
+    ? selectedMemberObj?.cycleStats
+      ? Number(selectedMemberObj.cycleStats.totalOutstanding ?? 0)
+      : !selectedMemberFilter && groupProfile?.cycle?.totalOutstanding !== undefined
+        ? Number(groupProfile.cycle.totalOutstanding ?? 0)
+        : activeLoans.reduce((sum, l) => sum + Number(l.principalAmount || 0), 0)
+    : activeLoans.reduce((sum, l) => sum + Number(l.principalAmount || 0), 0);
 
   const toggleExpand = (id) => {
     setExpandedLoanId((prev) => (prev === id ? null : id));
@@ -78,7 +85,7 @@ export default function Loans() {
       <div className="bg-amber-800 text-white p-4 rounded-2xl shadow-sm flex items-center justify-between">
         <div>
           <h1 className="font-extrabold text-base">{t('loansTitle')}</h1>
-          <p className="text-xs text-amber-200 mt-0.5">{t('interestRate')}: 2% / Month</p>
+          <p className="text-xs text-amber-200 mt-0.5">{t('interestRate')}: 2% {t('perMonthFull')}</p>
         </div>
         <div className="bg-amber-700 p-2.5 rounded-xl text-amber-200">
           <HandCoins className="w-6 h-6" />
@@ -132,7 +139,7 @@ export default function Loans() {
             spinnerClassName="w-3 h-3"
             className="text-[10px] text-slate-400 hover:text-slate-700 font-bold px-1.5 py-1 flex items-center space-x-1 cursor-pointer shrink-0"
           >
-            <span>Clear</span>
+            <span>{t('clearBtn')}</span>
           </LoadingButton>
         )}
       </div>
@@ -149,7 +156,7 @@ export default function Loans() {
           <span className="text-xs font-bold text-amber-900 block">{t('totalLoans')}:</span>
           {selectedMemberFilter && (
             <span className="text-[10px] text-amber-700 font-medium block truncate">
-              Member: {members.find((m) => m.id === selectedMemberFilter)?.name}
+              {t('memberFilterSub')}: {members.find((m) => m.id === selectedMemberFilter)?.name}
             </span>
           )}
         </div>
@@ -192,7 +199,7 @@ export default function Loans() {
               />
 
               {week.items.map((loan) => {
-                const details = calculateLoanDetails(loan, repayments);
+                const details = calculateLoanDetails(loan, repayments, undefined, language);
                 const isExpanded = expandedLoanId === loan.id;
                 const hasStamps = Array.isArray(loan.stamps) && loan.stamps.length > 0;
 
@@ -209,7 +216,7 @@ export default function Loans() {
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center flex-wrap gap-1.5">
                           <span className="text-xs font-black text-slate-900 truncate">
-                            {loan.memberName || 'Member Loan'}
+                            {loan.memberName || t('memberLoanFallback')}
                           </span>
                           <span
                             className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full shrink-0 ${
@@ -229,7 +236,7 @@ export default function Loans() {
                           <span>•</span>
                           <span>{formatDate(loan.date, language)}</span>
                           <span>•</span>
-                          <span>{details.elapsedMonths} mos</span>
+                          <span>{details.elapsedMonths} {t('monthsShort')}</span>
                         </div>
 
                         {/* Shape Stamp Badges */}
@@ -237,14 +244,15 @@ export default function Loans() {
                           <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
                             {loan.stamps.map((st, idx) => {
                               const meta = getShapeMeta(st.shape);
+                              const shapeName = getLocalizedShapeName(st.shape, t);
                               return (
                                 <span
                                   key={idx}
                                   className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold ${meta.bgColor} ${meta.borderColor} ${meta.textColor}`}
-                                  title={`${meta.name}: ${formatCurrency(st.value)}`}
+                                  title={`${shapeName}: ${formatCurrency(st.value)}`}
                                 >
                                   <ShapeIcon shape={st.shape} className="w-3 h-3" />
-                                  <span>{meta.name}</span>
+                                  <span>{shapeName}</span>
                                 </span>
                               );
                             })}
@@ -258,7 +266,7 @@ export default function Loans() {
                             {formatCurrency(loan.principalAmount)}
                           </div>
                           <div className="text-[11px] font-semibold text-rose-600">
-                            Due Int: {formatCurrency(details.unpaidAccruedInterest)}
+                            {t('dueInterestPrefix')} {formatCurrency(details.unpaidAccruedInterest)}
                           </div>
                         </div>
                         {isExpanded ? (
@@ -278,7 +286,7 @@ export default function Loans() {
                             <span>{t('monthlyInterestBreakdown')}</span>
                           </div>
                           <span className="text-amber-800 bg-amber-100 px-2 py-0.5 rounded-md text-[10px]">
-                            2% / month
+                            2% {t('perMonthFull')}
                           </span>
                         </div>
 
@@ -315,16 +323,16 @@ export default function Loans() {
                           <table className="w-full text-left border-collapse">
                             <thead>
                               <tr className="bg-slate-100 text-slate-600 text-[10px] font-bold uppercase border-b border-slate-200">
-                                <th className="py-2 px-3">Month</th>
-                                <th className="py-2 px-3 text-right">Accrued (2%)</th>
-                                <th className="py-2 px-3 text-right">Cumulative</th>
+                                <th className="py-2 px-3">{t('monthCol')}</th>
+                                <th className="py-2 px-3 text-right">{t('accruedRateCol').replace('{rate}', '2%')}</th>
+                                <th className="py-2 px-3 text-right">{t('cumulativeCol')}</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 font-medium">
                               {details.monthlyBreakdown.map((row) => (
                                 <tr key={row.monthIndex} className="hover:bg-slate-50">
                                   <td className="py-2 px-3 text-slate-800 font-semibold">
-                                    Month {row.monthIndex} ({row.monthName})
+                                    {t('monthPrefix')} {row.monthIndex} ({row.monthName})
                                   </td>
                                   <td className="py-2 px-3 text-right text-amber-700 font-bold">
                                     {formatCurrency(row.monthlyAccrued)}

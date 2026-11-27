@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { LocationHierarchy, SHGGroup } from '../types';
+import type { LocationHierarchy, MemberCycleStats, SHGGroup } from '../types';
 import { api } from '../api/client';
 
 interface EditableShape {
@@ -44,6 +44,7 @@ interface GroupDetailData extends SHGGroup {
     husbandName?: string | null;
     mobileNo?: string | null;
     isActive?: boolean;
+    cycleStats?: MemberCycleStats | null;
   }[];
   shapes: {
     id?: string;
@@ -126,33 +127,20 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
 
   // Cascading Options
   const availableDistricts = useMemo(() => {
-    if (!selectedState) return locationHierarchy.districts;
+    if (!selectedState) return [];
     const tree = locationHierarchy.hierarchy[selectedState];
     return tree ? Object.keys(tree).sort() : [];
   }, [selectedState, locationHierarchy]);
 
   const availableBlocks = useMemo(() => {
-    if (!selectedState && !selectedDistrict) return locationHierarchy.blocks;
-    if (selectedState && selectedDistrict) {
-      const tree = locationHierarchy.hierarchy[selectedState]?.[selectedDistrict];
-      return tree ? Object.keys(tree).sort() : [];
-    }
-    const blocksSet = new Set<string>();
-    for (const st in locationHierarchy.hierarchy) {
-      if (locationHierarchy.hierarchy[st][selectedDistrict]) {
-        for (const b in locationHierarchy.hierarchy[st][selectedDistrict]) {
-          blocksSet.add(b);
-        }
-      }
-    }
-    return [...blocksSet].sort();
+    if (!selectedState || !selectedDistrict) return [];
+    const tree = locationHierarchy.hierarchy[selectedState]?.[selectedDistrict];
+    return tree ? Object.keys(tree).sort() : [];
   }, [selectedState, selectedDistrict, locationHierarchy]);
 
   const availablePanchayats = useMemo(() => {
-    if (selectedState && selectedDistrict && selectedBlock) {
-      return locationHierarchy.hierarchy[selectedState]?.[selectedDistrict]?.[selectedBlock] || [];
-    }
-    return locationHierarchy.panchayats;
+    if (!selectedState || !selectedDistrict || !selectedBlock) return [];
+    return [...(locationHierarchy.hierarchy[selectedState]?.[selectedDistrict]?.[selectedBlock] || [])].sort();
   }, [selectedState, selectedDistrict, selectedBlock, locationHierarchy]);
 
   // Handle cascading filter resets
@@ -194,8 +182,9 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
         const matchesName = g.name.toLowerCase().includes(q);
         const matchesHindi = g.hindiName?.toLowerCase().includes(q);
         const matchesVillage = g.village?.toLowerCase().includes(q);
+        const matchesTola = g.tola?.toLowerCase().includes(q);
         const matchesAddress = g.address?.toLowerCase().includes(q);
-        if (!matchesName && !matchesHindi && !matchesVillage && !matchesAddress) return false;
+        if (!matchesName && !matchesHindi && !matchesVillage && !matchesTola && !matchesAddress) return false;
       }
       return true;
     });
@@ -556,10 +545,13 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
               <div className="relative">
                 <select
                   value={selectedDistrict}
+                  disabled={!selectedState}
                   onChange={(e) => handleDistrictChange(e.target.value)}
-                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-slate-50"
                 >
-                  <option value="">All Districts ({availableDistricts.length})</option>
+                  <option value="">
+                    {selectedState ? `All Districts (${availableDistricts.length})` : 'Select State first'}
+                  </option>
                   {availableDistricts.map((dst) => (
                     <option key={dst} value={dst}>
                       {dst}
@@ -578,10 +570,13 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
               <div className="relative">
                 <select
                   value={selectedBlock}
+                  disabled={!selectedDistrict}
                   onChange={(e) => handleBlockChange(e.target.value)}
-                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-slate-50"
                 >
-                  <option value="">All Blocks ({availableBlocks.length})</option>
+                  <option value="">
+                    {selectedDistrict ? `All Blocks (${availableBlocks.length})` : 'Select District first'}
+                  </option>
                   {availableBlocks.map((blk) => (
                     <option key={blk} value={blk}>
                       {blk}
@@ -600,10 +595,13 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
               <div className="relative">
                 <select
                   value={selectedPanchayat}
+                  disabled={!selectedBlock}
                   onChange={(e) => setSelectedPanchayat(e.target.value)}
-                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer"
+                  className="w-full pl-3 pr-8 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white text-xs text-slate-800 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-hidden appearance-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-slate-50"
                 >
-                  <option value="">All Panchayats ({availablePanchayats.length})</option>
+                  <option value="">
+                    {selectedBlock ? `All Panchayats (${availablePanchayats.length})` : 'Select Block first'}
+                  </option>
                   {availablePanchayats.map((pnc) => (
                     <option key={pnc} value={pnc}>
                       {pnc}
@@ -681,10 +679,12 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                           <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                           <div>
                             <div className="font-semibold text-slate-800">
-                              {g.panchayat}, {g.block}
+                              {g.tola ? `${g.tola}, ` : ''}
+                              {g.village ? `${g.village}, ` : ''}
+                              {g.panchayat}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {g.district}, {g.state}
+                              {g.block}, {g.district}, {g.state}
                             </div>
                           </div>
                         </div>
@@ -696,6 +696,7 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/60">
                             <Layers className="w-3 h-3" />
                             Cycle {g.currentCycle?.cycleNo || 1}
+                            {g.currentCycle?.currentWeek ? ` • Wk ${g.currentCycle.currentWeek}` : ''}
                           </span>
                           <div className="text-[11px] text-slate-500 flex items-center gap-1">
                             <Calendar className="w-3 h-3 text-slate-400" />
@@ -722,7 +723,7 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                       <td className="py-4 px-4 text-right">
                         <div className="font-bold text-purple-700">{formatRupees(g.activeLoanAmount)}</div>
                         <div className="text-[10px] text-slate-400 font-normal">
-                          {g.activeLoanCount || 0} active loans
+                          {g.activeLoanCount || 0} loans • Box {formatRupees(g.currentCycle?.currentBalance ?? 0)}
                         </div>
                       </td>
 
@@ -1029,7 +1030,7 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                                 </span>
                                 <span className="text-[11px] text-slate-500 block mt-0.5">
                                   {editForm.approvalRequired
-                                    ? 'Field entries require Admin sign-off in Finance before approval.'
+                                    ? 'Loan and repayment entries require Admin sign-off in Finance before approval.'
                                     : 'Field entries are marked approved automatically upon submission.'}
                                 </span>
                               </div>
@@ -1167,6 +1168,62 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                       </div>
                     </div>
 
+                    {/* Cycle Financial Summary (from cycles table) */}
+                    {groupDetail.currentCycle && (
+                      <div className="bg-emerald-50/60 rounded-2xl p-4 border border-emerald-200/80 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold text-emerald-950 uppercase tracking-wider flex items-center gap-1.5">
+                            <Layers className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>Cycle {groupDetail.currentCycle.cycleNo} Financial Summary</span>
+                          </h4>
+                          <span className="text-[11px] font-semibold text-emerald-700">
+                            Cash in Box: {formatRupees(groupDetail.currentCycle.currentBalance ?? 0)}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                          <div className="bg-white p-2.5 rounded-xl border border-emerald-200/70">
+                            <div className="text-[10px] text-slate-500 uppercase font-semibold">Total Savings</div>
+                            <div className="text-sm font-bold text-emerald-800 mt-0.5">
+                              {formatRupees(groupDetail.currentCycle.totalDeposit ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {groupDetail.currentCycle.totalStamps ?? 0} stamps
+                            </div>
+                          </div>
+                          <div className="bg-white p-2.5 rounded-xl border border-emerald-200/70">
+                            <div className="text-[10px] text-slate-500 uppercase font-semibold">Total Loan</div>
+                            <div className="text-sm font-bold text-slate-900 mt-0.5">
+                              {formatRupees(groupDetail.currentCycle.totalLoan ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {groupDetail.currentCycle.totalNumberOfLoans ?? 0} loans
+                            </div>
+                          </div>
+                          <div className="bg-white p-2.5 rounded-xl border border-emerald-200/70">
+                            <div className="text-[10px] text-slate-500 uppercase font-semibold">Outstanding</div>
+                            <div className="text-sm font-bold text-purple-700 mt-0.5">
+                              {formatRupees(groupDetail.currentCycle.totalOutstanding ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Principal due</div>
+                          </div>
+                          <div className="bg-white p-2.5 rounded-xl border border-emerald-200/70">
+                            <div className="text-[10px] text-slate-500 uppercase font-semibold">Repaid Prin.</div>
+                            <div className="text-sm font-bold text-cyan-700 mt-0.5">
+                              {formatRupees(groupDetail.currentCycle.totalRepaymentsPrincipal ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Principal repaid</div>
+                          </div>
+                          <div className="bg-white p-2.5 rounded-xl border border-emerald-200/70">
+                            <div className="text-[10px] text-slate-500 uppercase font-semibold">Repaid Int.</div>
+                            <div className="text-sm font-bold text-indigo-700 mt-0.5">
+                              {formatRupees(groupDetail.currentCycle.totalRepaymentsInterest ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Interest earned</div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Associated Operator Logins */}
                     <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200">
                       <div className="flex items-center justify-between mb-3">
@@ -1271,22 +1328,48 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                               <tr>
                                 <th className="py-2.5 px-3">HH No</th>
                                 <th className="py-2.5 px-3">Member Name</th>
-                                <th className="py-2.5 px-3">Husband / Family</th>
-                                <th className="py-2.5 px-3">Mobile</th>
-                                <th className="py-2.5 px-3 text-center">Status</th>
+                                <th className="py-2.5 px-3 text-right">Savings (St.)</th>
+                                <th className="py-2.5 px-3 text-right">Loans (# / ₹)</th>
+                                <th className="py-2.5 px-3 text-right">Repaid (P / I)</th>
+                                <th className="py-2.5 px-3 text-right">Outstanding</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
                               {groupDetail.members.map((m) => (
                                 <tr key={m.id} className="hover:bg-slate-50/60">
-                                  <td className="py-2 px-3 font-mono font-semibold text-slate-800">{m.hhNo}</td>
-                                  <td className="py-2 px-3 font-medium text-slate-900">{m.name}</td>
-                                  <td className="py-2 px-3 text-slate-500">{m.husbandName || '-'}</td>
-                                  <td className="py-2 px-3 text-slate-500 font-mono">{m.mobileNo || '-'}</td>
-                                  <td className="py-2 px-3 text-center">
-                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                                      Active
-                                    </span>
+                                  <td className="py-2 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">{m.hhNo}</td>
+                                  <td className="py-2 px-3">
+                                    <div className="font-medium text-slate-900">{m.name}</div>
+                                    <div className="text-[10px] text-slate-400">
+                                      {m.husbandName || '-'} {m.mobileNo ? `• ${m.mobileNo}` : ''}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    <div className="font-bold text-emerald-700">
+                                      {formatRupees(m.cycleStats?.totalDeposit ?? 0)}
+                                    </div>
+                                    <div className="text-[10px] text-slate-400">
+                                      {m.cycleStats?.totalStamps ?? 0} st.
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    <div className="font-semibold text-slate-800">
+                                      {formatRupees(m.cycleStats?.totalLoan ?? 0)}
+                                    </div>
+                                    <div className="text-[10px] text-slate-400">
+                                      {m.cycleStats?.totalNumberOfLoans ?? 0} loans
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    <div className="font-semibold text-cyan-700">
+                                      {formatRupees(m.cycleStats?.totalRepaymentsPrincipal ?? 0)}
+                                    </div>
+                                    <div className="text-[10px] text-indigo-600">
+                                      Int: {formatRupees(m.cycleStats?.totalRepaymentsInterest ?? 0)}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right font-bold text-purple-700 whitespace-nowrap">
+                                    {formatRupees(m.cycleStats?.totalOutstanding ?? 0)}
                                   </td>
                                 </tr>
                               ))}

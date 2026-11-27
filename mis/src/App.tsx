@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { api } from './api/client';
 import type { NavPage } from './components/Sidebar';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
+import { BrandLogo } from './components/BrandLogo';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
 import { ShgListPage } from './pages/ShgListPage';
@@ -11,10 +13,45 @@ import { MasterPage } from './pages/MasterPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { DashboardKPIs, LocationHierarchy, MISUser, SHGGroup } from './types';
 
+const EMPTY_KPIS: DashboardKPIs = {
+  totalGroups: 0,
+  totalMembers: 0,
+  totalActivePortfolio: 0,
+  activeLoansCount: 0,
+  totalSavingsCollected: 0,
+  totalStamps: 0,
+  totalLoansDisbursed: 0,
+  totalRepaymentsPrincipal: 0,
+  totalRepaymentsInterest: 0,
+  totalCashInBox: 0,
+  pendingApprovals: {
+    totalCount: 0,
+    totalAmount: 0,
+    depositsCount: 0,
+    loansCount: 0,
+  },
+};
+
+const EMPTY_LOCATIONS: LocationHierarchy = {
+  states: [],
+  districts: [],
+  blocks: [],
+  panchayats: [],
+  villages: [],
+  hierarchy: {},
+  villageHierarchy: {},
+  villageMap: {},
+};
+
 export const App: React.FC = () => {
   const [currentUser, setCurrentUser] = useState<MISUser | null>(() => api.getUser());
   const [activePage, setActivePage] = useState<NavPage>('home');
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [hasLoadedData, setHasLoadedData] = useState<boolean>(() => {
+    const u = api.getUser();
+    return Boolean(u && api.getCachedBootstrap(u.id));
+  });
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
     return localStorage.getItem('mis_sidebar_collapsed') === 'true';
   });
@@ -27,75 +64,95 @@ export const App: React.FC = () => {
     });
   };
 
-  // App-level Shared Data
-  const [kpis, setKpis] = useState<DashboardKPIs>({
-    totalGroups: 4,
-    totalMembers: 48,
-    totalActivePortfolio: 185000,
-    activeLoansCount: 6,
-    totalSavingsCollected: 342000,
-    pendingApprovals: {
-      totalCount: 5,
-      totalAmount: 42500,
-      depositsCount: 3,
-      loansCount: 2,
-    },
+  // App-level Shared Data (hydrates immediately from per-user cache when available)
+  const [kpis, setKpis] = useState<DashboardKPIs>(() => {
+    const u = api.getUser();
+    return api.getCachedBootstrap(u?.id)?.dashboard?.kpis ?? EMPTY_KPIS;
   });
 
-  const [districtDistribution, setDistrictDistribution] = useState<{ district: string; groupCount: number }[]>([
-    { district: 'Patna', groupCount: 3 },
-    { district: 'Nalanda', groupCount: 1 },
-  ]);
-
-  const [groups, setGroups] = useState<SHGGroup[]>([]);
-  const [locationHierarchy, setLocationHierarchy] = useState<LocationHierarchy>({
-    states: ['Bihar'],
-    districts: ['Nalanda', 'Patna'],
-    blocks: ['Bihar Sharif', 'Danapur', 'Maner', 'Phulwari Sharif'],
-    panchayats: ['Haldichhapra', 'Maghra', 'Rampur', 'Saguna'],
-    hierarchy: {
-      Bihar: {
-        Patna: {
-          'Phulwari Sharif': ['Rampur'],
-          Danapur: ['Saguna'],
-          Maner: ['Haldichhapra'],
-        },
-        Nalanda: {
-          'Bihar Sharif': ['Maghra'],
-        },
-      },
-    },
+  const [districtDistribution, setDistrictDistribution] = useState<{ district: string; groupCount: number }[]>(() => {
+    const u = api.getUser();
+    return api.getCachedBootstrap(u?.id)?.dashboard?.districtDistribution ?? [];
   });
 
-  const loadAllData = async () => {
+  const [groups, setGroups] = useState<SHGGroup[]>(() => {
+    const u = api.getUser();
+    return api.getCachedBootstrap(u?.id)?.groups ?? [];
+  });
+
+  const [locationHierarchy, setLocationHierarchy] = useState<LocationHierarchy>(() => {
+    const u = api.getUser();
+    return api.getCachedBootstrap(u?.id)?.locations ?? EMPTY_LOCATIONS;
+  });
+
+  const loadAllData = useCallback(async (userOverride?: MISUser | null) => {
+    const targetUser = userOverride ?? currentUser;
+    if (!targetUser || !api.getToken()) return;
+
     setIsRefreshing(true);
+    setSyncError(null);
     try {
-      const [dash, grps, locs] = await Promise.all([
-        api.getDashboard(),
-        api.getGroups(),
-        api.getLocations(),
-      ]);
+      const payload = await api.getBootstrap();
+      if (payload?.dashboard?.kpis) setKpis(payload.dashboard.kpis);
+      if (payload?.dashboard?.districtDistribution) {
+        setDistrictDistribution(payload.dashboard.districtDistribution);
+      }
+      if (Array.isArray(payload?.groups)) setGroups(payload.groups);
+      if (payload?.locations) setLocationHierarchy(payload.locations);
 
-      if (dash?.kpis) setKpis(dash.kpis);
-      if (dash?.districtDistribution) setDistrictDistribution(dash.districtDistribution);
-      if (grps) setGroups(grps);
-      if (locs) setLocationHierarchy(locs);
+      api.saveCachedBootstrap(targetUser.id, payload);
+      setHasLoadedData(true);
     } catch (err) {
-      console.warn('[MIS App] Network sync error, operating on cached state:', err);
+      const msg = err instanceof Error ? err.message : 'Unable to sync latest data from server';
+      console.warn('[MIS App] Sync failed, preserving existing data:', err);
+      setSyncError(msg);
     } finally {
       setIsRefreshing(false);
     }
-  };
+  }, [currentUser]);
+
+  // Register auto-logout when refresh token expires or is revoked
+  useEffect(() => {
+    api.setOnAuthExpired(() => {
+      setCurrentUser(null);
+      setHasLoadedData(false);
+      setSyncError(null);
+      setKpis(EMPTY_KPIS);
+      setDistrictDistribution([]);
+      setGroups([]);
+      setLocationHierarchy(EMPTY_LOCATIONS);
+    });
+    return () => api.setOnAuthExpired(null);
+  }, []);
 
   useEffect(() => {
-    if (currentUser) {
-      loadAllData();
+    if (!currentUser) return;
+    const cached = api.getCachedBootstrap(currentUser.id);
+    if (cached) {
+      setKpis(cached.dashboard?.kpis ?? EMPTY_KPIS);
+      setDistrictDistribution(cached.dashboard?.districtDistribution ?? []);
+      setGroups(cached.groups ?? []);
+      setLocationHierarchy(cached.locations ?? EMPTY_LOCATIONS);
+      setHasLoadedData(true);
+    } else {
+      setHasLoadedData(false);
+      setKpis(EMPTY_KPIS);
+      setDistrictDistribution([]);
+      setGroups([]);
+      setLocationHierarchy(EMPTY_LOCATIONS);
     }
-  }, [currentUser]);
+    loadAllData(currentUser);
+  }, [currentUser?.id]);
 
   const handleLogout = () => {
     api.logout();
     setCurrentUser(null);
+    setHasLoadedData(false);
+    setSyncError(null);
+    setKpis(EMPTY_KPIS);
+    setDistrictDistribution([]);
+    setGroups([]);
+    setLocationHierarchy(EMPTY_LOCATIONS);
   };
 
   const handleNavigate = (page: NavPage) => {
@@ -114,6 +171,8 @@ export const App: React.FC = () => {
     );
   }
 
+  const isInitialLoading = isRefreshing && !hasLoadedData;
+
   return (
     <div className="flex min-h-screen bg-slate-950 font-sans text-slate-100 antialiased selection:bg-indigo-500 selection:text-white">
       {/* Fixed Left Navigation Sidebar */}
@@ -131,7 +190,7 @@ export const App: React.FC = () => {
       <div className="flex-1 flex flex-col min-w-0 transition-all duration-300">
         <Header
           activePage={activePage}
-          onRefresh={loadAllData}
+          onRefresh={() => loadAllData()}
           isRefreshing={isRefreshing}
           pendingCount={kpis.pendingApprovals.totalCount}
           onViewApprovals={() => handleNavigate('finance')}
@@ -143,39 +202,67 @@ export const App: React.FC = () => {
 
         {/* Page Content Container */}
         <main className="flex-1 p-6 sm:p-8 max-w-7xl w-full mx-auto">
-          {activePage === 'home' && (
-            <HomePage
-              kpis={kpis}
-              districtDistribution={districtDistribution}
-              onNavigate={handleNavigate}
-            />
+          {syncError && (
+            <div className="mb-6 bg-rose-950/70 border border-rose-500/40 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-rose-100">
+              <div className="flex items-center gap-2.5 text-xs font-medium">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>Sync issue: {syncError}{hasLoadedData ? ' (showing last synced data)' : ''}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadAllData()}
+                disabled={isRefreshing}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                <span>Retry</span>
+              </button>
+            </div>
           )}
 
-          {activePage === 'shg-list' && (
-            <ShgListPage
-              groups={groups}
-              locationHierarchy={locationHierarchy}
-              onRefresh={loadAllData}
-              onOpenCreateModal={() => handleNavigate('master')}
-            />
+          {isInitialLoading && activePage === 'home' ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 animate-pulse">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="bg-white/90 rounded-2xl p-6 h-40 border border-slate-200/80" />
+              ))}
+            </div>
+          ) : (
+            <>
+              {activePage === 'home' && (
+                <HomePage
+                  kpis={kpis}
+                  districtDistribution={districtDistribution}
+                  onNavigate={handleNavigate}
+                />
+              )}
+
+              {activePage === 'shg-list' && (
+                <ShgListPage
+                  groups={groups}
+                  locationHierarchy={locationHierarchy}
+                  onRefresh={() => loadAllData()}
+                  onOpenCreateModal={() => handleNavigate('master')}
+                />
+              )}
+
+              {activePage === 'finance' && (
+                <FinancePage
+                  locationHierarchy={locationHierarchy}
+                  onRefreshData={() => loadAllData()}
+                />
+              )}
+
+              {activePage === 'master' && <MasterPage />}
+
+              {activePage === 'settings' && <SettingsPage />}
+            </>
           )}
-
-          {activePage === 'finance' && (
-            <FinancePage
-              locationHierarchy={locationHierarchy}
-              onRefreshData={loadAllData}
-            />
-          )}
-
-          {activePage === 'master' && <MasterPage />}
-
-          {activePage === 'settings' && <SettingsPage />}
         </main>
 
         {/* Footer */}
         <footer className="border-t border-slate-900 bg-slate-950/80 px-8 py-4 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <BrandLogo size="xs" />
             <span>SHG Central MIS Engine v2.4</span>
             <span className="text-slate-700">•</span>
             <span>

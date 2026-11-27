@@ -91,6 +91,20 @@ export function getCycleWeekInfo(
   };
 }
 
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+
+/** Returns calendar weekday name ('Monday', 'Tuesday', ...) for 'YYYY-MM-DD' using UTC calendar date. */
+export function getWeekdayNameYMD(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return WEEKDAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] || 'Monday';
+}
+
+/** Returns the Monday..Sunday ('YYYY-MM-DD') bounds of the calendar week containing `ymd`. */
+export function getWeekRangeYMD(ymd: string): { weekStartYMD: string; weekEndYMD: string } {
+  const weekStartYMD = getMondayOfWeekYMD(ymd);
+  return { weekStartYMD, weekEndYMD: addDays(weekStartYMD, 6) };
+}
+
 /** Whole weeks (1-based, Monday-aligned) elapsed in a cycle as of `today`, clamped to [0, durationWeeks]. */
 export function currentCycleWeek(startDate: string, durationWeeks: number, today: string): number {
   const info = getCycleWeekInfo(today, startDate);

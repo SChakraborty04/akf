@@ -23,7 +23,7 @@ export default function SummaryCard({ summary }) {
             {formatCurrency(summary.totalSaving)}
           </div>
           <div className="text-[10px] text-emerald-300/80 mt-0.5 font-medium">
-            Group Deposits
+            {t('groupDepositsSub')}
           </div>
         </div>
 
@@ -37,7 +37,9 @@ export default function SummaryCard({ summary }) {
             {formatCurrency(summary.totalLoan)}
           </div>
           <div className="text-[10px] text-amber-300/80 mt-0.5 font-medium">
-            Active Principal
+            {summary.totalNumberOfLoans !== undefined
+              ? t('loansDisbursedCount').replace('{count}', Number(summary.totalNumberOfLoans || 0))
+              : t('totalDisbursedSub')}
           </div>
         </div>
 
@@ -51,24 +53,44 @@ export default function SummaryCard({ summary }) {
             {formatCurrency(summary.avlBalance)}
           </div>
           <div className="text-[10px] text-cyan-200/80 mt-0.5 font-medium">
-            Cash In-Hand
+            {t('cashInHandSub')}
           </div>
         </div>
 
-        {/* 4. Interest Receivable */}
+        {/* 4. Total Outstanding */}
         <div className="bg-emerald-950/50 backdrop-blur-sm p-3 rounded-xl border border-emerald-700/40">
           <div className="flex items-center space-x-1.5 text-emerald-300 text-xs mb-1 font-medium">
             <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="truncate">{t('interestReceivable')}</span>
+            <span className="truncate">{t('totalOutstanding')}</span>
           </div>
           <div className="text-lg font-extrabold text-emerald-300 tracking-tight">
-            {formatCurrency(summary.interestReceivable)}
+            {formatCurrency(summary.totalOutstanding ?? 0)}
           </div>
           <div className="text-[10px] text-emerald-300/80 mt-0.5 font-medium">
-            Unpaid 2%/mo
+            {t('outstandingPrincipalSub')}
           </div>
         </div>
       </div>
+
+      {/* Cycle Breakdown Strip from cycles table */}
+      {(summary.totalStamps !== undefined || summary.totalRepayments !== undefined) && (
+        <div className="grid grid-cols-2 gap-2 mt-3 pt-3 border-t border-emerald-700/40 relative z-10 text-center">
+          <div className="bg-emerald-950/40 rounded-lg px-2 py-1.5 border border-emerald-700/30">
+            <div className="text-[9px] uppercase font-bold text-emerald-300/80">{t('totalStampsLabel')}</div>
+            <div className="text-xs font-extrabold text-white">
+              {Number(summary.totalStamps || 0).toLocaleString('en-IN')}
+            </div>
+          </div>
+          <div className="bg-emerald-950/40 rounded-lg px-2 py-1.5 border border-emerald-700/30">
+            <div className="text-[9px] uppercase font-bold text-cyan-300/80">{t('repaidTotalLabel')}</div>
+            <div className="text-xs font-extrabold text-white">
+              {formatCurrency(
+                Number(summary.totalRepaymentsPrincipal || 0) + Number(summary.totalRepaymentsInterest || 0)
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

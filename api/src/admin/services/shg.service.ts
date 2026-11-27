@@ -8,19 +8,24 @@ import {
   loanShapes,
   loans,
   locations,
+  memberCycle,
   members,
   repayments,
+  systemSettings,
   users,
 } from '../../db/schema';
 import { notFound, unprocessable } from '../../lib/errors';
+import { addDays, currentCycleWeek, getWeekdayNameYMD, todayInTimezone } from '../../lib/dates';
 import { hashPassword } from '../../lib/password';
 import { DEFAULT_SHAPES } from '../../db/seed';
+import { ensureMemberCycleRows } from '../../services/cycle-totals.service';
 
 export type ShgFilters = {
   state?: string;
   district?: string;
   block?: string;
   panchayat?: string;
+  village?: string;
   search?: string;
   isActive?: boolean;
   accessibleGroupIds?: string[];
@@ -35,6 +40,7 @@ export type CreateShgInput = {
   block: string;
   panchayat: string;
   village?: string;
+  tola?: string;
   stampValue?: number;
   maxStampsPerMember?: number;
   monthlyInterestRate?: string;
@@ -43,6 +49,8 @@ export type CreateShgInput = {
   approvalRequired?: boolean;
   meetingDay?: string;
   cycleNo?: number;
+  startDate?: string;
+  endDate?: string;
   durationWeeks?: number;
   // Operator credentials (optional)
   operatorUsername?: string;
@@ -105,8 +113,11 @@ export async function listLocations(db: Db) {
   const panchayats = [...new Set(allRows.map((r) => r.panchayat).filter(Boolean))].sort();
   const villages = [...new Set(allRows.map((r) => r.village).filter(Boolean))].sort() as string[];
 
-  // Build cascading tree: { [state]: { [district]: { [block]: string[] (panchayats) } } }
+  // Build cascading tree:
+  // - hierarchy: { [state]: { [district]: { [block]: string[] (panchayats) } } }
+  // - villageHierarchy: { [state]: { [district]: { [block]: { [panchayat]: string[] (villages) } } } }
   const hierarchy: Record<string, Record<string, Record<string, string[]>>> = {};
+  const villageHierarchy: Record<string, Record<string, Record<string, Record<string, string[]>>>> = {};
   const villageMap: Record<string, string[]> = {};
 
   for (const r of allRows) {
@@ -118,7 +129,17 @@ export async function listLocations(db: Db) {
       hierarchy[r.state][r.district][r.block].push(r.panchayat);
     }
 
+    if (!villageHierarchy[r.state]) villageHierarchy[r.state] = {};
+    if (!villageHierarchy[r.state][r.district]) villageHierarchy[r.state][r.district] = {};
+    if (!villageHierarchy[r.state][r.district][r.block]) villageHierarchy[r.state][r.district][r.block] = {};
+    if (!villageHierarchy[r.state][r.district][r.block][r.panchayat]) {
+      villageHierarchy[r.state][r.district][r.block][r.panchayat] = [];
+    }
+
     if (r.village) {
+      if (!villageHierarchy[r.state][r.district][r.block][r.panchayat].includes(r.village)) {
+        villageHierarchy[r.state][r.district][r.block][r.panchayat].push(r.village);
+      }
       if (!villageMap[r.panchayat]) villageMap[r.panchayat] = [];
       if (!villageMap[r.panchayat].includes(r.village)) {
         villageMap[r.panchayat].push(r.village);
@@ -126,7 +147,21 @@ export async function listLocations(db: Db) {
     }
   }
 
-  return { states, districts, blocks, panchayats, villages, hierarchy, villageMap };
+  for (const st of Object.keys(hierarchy)) {
+    for (const dst of Object.keys(hierarchy[st])) {
+      for (const blk of Object.keys(hierarchy[st][dst])) {
+        hierarchy[st][dst][blk].sort();
+        for (const pan of Object.keys(villageHierarchy[st][dst][blk] || {})) {
+          villageHierarchy[st][dst][blk][pan].sort();
+        }
+      }
+    }
+  }
+  for (const pan of Object.keys(villageMap)) {
+    villageMap[pan].sort();
+  }
+
+  return { states, districts, blocks, panchayats, villages, hierarchy, villageHierarchy, villageMap };
 }
 
 /**
@@ -139,6 +174,7 @@ export async function listAdminGroups(db: Db, filters: ShgFilters = {}) {
   if (filters.district) conds.push(eq(groups.district, filters.district));
   if (filters.block) conds.push(eq(groups.block, filters.block));
   if (filters.panchayat) conds.push(eq(groups.panchayat, filters.panchayat));
+  if (filters.village) conds.push(eq(groups.village, filters.village));
   if (filters.isActive !== undefined) conds.push(eq(groups.isActive, filters.isActive));
   if (filters.accessibleGroupIds) {
     if (filters.accessibleGroupIds.length === 0) return [];
@@ -151,6 +187,7 @@ export async function listAdminGroups(db: Db, filters: ShgFilters = {}) {
         ilike(groups.name, q),
         ilike(groups.hindiName, q),
         ilike(groups.village, q),
+        ilike(groups.tola, q),
         ilike(groups.address, q),
       ),
     );
@@ -167,61 +204,45 @@ export async function listAdminGroups(db: Db, filters: ShgFilters = {}) {
 
   const groupIds = groupRows.map((g) => g.id);
 
-  // Aggregate metrics: member count
-  const memberCounts = await db
-    .select({ groupId: members.groupId, total: count() })
-    .from(members)
-    .where(and(inArray(members.groupId, groupIds), eq(members.isActive, true)))
-    .groupBy(members.groupId);
+  // Run member counts and current cycles in parallel
+  const today = todayInTimezone('Asia/Kolkata');
+  const [memberCounts, cycleRows] = await Promise.all([
+    db
+      .select({ groupId: members.groupId, total: count() })
+      .from(members)
+      .where(and(inArray(members.groupId, groupIds), eq(members.isActive, true)))
+      .groupBy(members.groupId),
+    db
+      .select()
+      .from(cycles)
+      .where(and(inArray(cycles.groupId, groupIds), eq(cycles.isCurrent, true))),
+  ]);
   const memberCountMap = new Map(memberCounts.map((m) => [m.groupId, m.total]));
-
-  // Aggregate total savings deposited
-  const depositSums = await db
-    .select({
-      groupId: deposits.groupId,
-      totalAmount: sql<number>`coalesce(sum(${deposits.totalAmount}), 0)::int`,
-    })
-    .from(deposits)
-    .where(and(inArray(deposits.groupId, groupIds), eq(deposits.approvalStatus, 'approved')))
-    .groupBy(deposits.groupId);
-  const depositMap = new Map(depositSums.map((d) => [d.groupId, d.totalAmount]));
-
-  // Aggregate active loans
-  const loanSums = await db
-    .select({
-      groupId: loans.groupId,
-      activeAmount: sql<number>`coalesce(sum(${loans.principalAmount}), 0)::int`,
-      activeCount: count(),
-    })
-    .from(loans)
-    .where(and(inArray(loans.groupId, groupIds), eq(loans.status, 'active'), eq(loans.approvalStatus, 'approved')))
-    .groupBy(loans.groupId);
-  const loanMap = new Map(loanSums.map((l) => [l.groupId, l]));
-
-  // Get current cycle per group
-  const cycleRows = await db
-    .select()
-    .from(cycles)
-    .where(and(inArray(cycles.groupId, groupIds), eq(cycles.isCurrent, true)));
   const cycleMap = new Map(cycleRows.map((c) => [c.groupId, c]));
 
-  return groupRows.map((g) => ({
-    ...g,
-    memberCount: memberCountMap.get(g.id) ?? 0,
-    totalDeposits: depositMap.get(g.id) ?? 0,
-    activeLoanAmount: loanMap.get(g.id)?.activeAmount ?? 0,
-    activeLoanCount: loanMap.get(g.id)?.activeCount ?? 0,
-    currentCycle: cycleMap.get(g.id) ?? null,
-  }));
+  return groupRows.map((g) => {
+    const cycle = cycleMap.get(g.id);
+    return {
+      ...g,
+      memberCount: memberCountMap.get(g.id) ?? 0,
+      totalDeposits: cycle?.totalDeposit ?? 0,
+      activeLoanAmount: cycle?.totalOutstanding ?? 0,
+      activeLoanCount: cycle?.totalNumberOfLoans ?? 0,
+      currentCycle: cycle
+        ? { ...cycle, currentWeek: currentCycleWeek(cycle.startDate, cycle.durationWeeks, today) }
+        : null,
+    };
+  });
 }
 
 /**
- * Single SHG detail with full members, current cycle, shapes, and users.
+ * Single SHG detail with full members (+ `member_cycle` totals), current cycle, shapes, and users.
  */
 export async function getAdminGroupDetail(db: Db, groupId: string) {
   const [group] = await db.select().from(groups).where(eq(groups.id, groupId)).limit(1);
   if (!group) throw notFound('Group');
 
+  const today = todayInTimezone('Asia/Kolkata');
   const [memberList, shapeList, cycleList, userList] = await Promise.all([
     db.select().from(members).where(eq(members.groupId, groupId)).orderBy(members.hhNo),
     db
@@ -243,12 +264,40 @@ export async function getAdminGroupDetail(db: Db, groupId: string) {
       .where(eq(users.groupId, groupId)),
   ]);
 
+  const activeCycle = cycleList.find((c) => c.isCurrent) ?? null;
+  const mcRows = activeCycle
+    ? await db.select().from(memberCycle).where(eq(memberCycle.cycleId, activeCycle.id))
+    : [];
+  const mcByMemberId = new Map(mcRows.map((r) => [r.memberId, r]));
+
+  const membersWithCycle = memberList.map((m) => {
+    const mc = mcByMemberId.get(m.id);
+    return {
+      ...m,
+      cycleStats: mc
+        ? {
+            cycleId: mc.cycleId,
+            totalDeposit: mc.totalDeposit,
+            totalStamps: mc.totalStamps,
+            totalNumberOfLoans: mc.totalNumberOfLoans,
+            totalLoan: mc.totalLoan,
+            totalOutstanding: mc.totalOutstanding,
+            totalRepaymentsPrincipal: mc.totalRepaymentsPrincipal,
+            totalRepaymentsInterest: mc.totalRepaymentsInterest,
+            currentBalance: mc.currentBalance,
+          }
+        : null,
+    };
+  });
+
   return {
     ...group,
-    members: memberList,
+    members: membersWithCycle,
     shapes: shapeList,
     cycles: cycleList,
-    currentCycle: cycleList.find((c) => c.isCurrent) ?? null,
+    currentCycle: activeCycle
+      ? { ...activeCycle, currentWeek: currentCycleWeek(activeCycle.startDate, activeCycle.durationWeeks, today) }
+      : null,
     users: userList,
   };
 }
@@ -271,6 +320,45 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
     }
   }
 
+  const needsSystemDefaults =
+    input.maxLoanAmount === undefined ||
+    input.stampValue === undefined ||
+    input.maxStampsPerMember === undefined ||
+    input.monthlyInterestRate === undefined ||
+    input.approvalRequired === undefined;
+
+  let settingsMap = new Map<string, string>();
+  if (needsSystemDefaults) {
+    const settingRows = await tx.select().from(systemSettings);
+    settingsMap = new Map(settingRows.map((s) => [s.key, s.value]));
+  }
+
+  const defaultMaxLoan = Number(settingsMap.get('default_max_loan_amount')) || 50000;
+  const defaultStampVal = Number(settingsMap.get('default_stamp_value')) || 50;
+  const defaultMaxStamps = Number(settingsMap.get('default_max_stamps_per_meeting')) || 5;
+  const defaultInterest = settingsMap.get('global_interest_rate') || '0.0200';
+  const defaultApproval = (settingsMap.get('require_transaction_approval') ?? 'true') === 'true';
+
+  const resolvedMaxLoan =
+    input.maxLoanAmount !== undefined && Number.isFinite(Number(input.maxLoanAmount)) && Number(input.maxLoanAmount) > 0
+      ? Math.round(Number(input.maxLoanAmount))
+      : defaultMaxLoan;
+
+  const today = todayInTimezone('Asia/Kolkata');
+  const cycleStartDate =
+    input.startDate && /^\d{4}-\d{2}-\d{2}$/.test(input.startDate) ? input.startDate : today;
+  const durationWeeks =
+    input.durationWeeks !== undefined && Number(input.durationWeeks) > 0
+      ? Math.round(Number(input.durationWeeks))
+      : 52;
+  const cycleNo =
+    input.cycleNo !== undefined && Number(input.cycleNo) > 0 ? Math.round(Number(input.cycleNo)) : 1;
+  const cycleEndDate =
+    input.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate)
+      ? input.endDate
+      : addDays(cycleStartDate, durationWeeks * 7 - 1);
+  const resolvedMeetingDay = input.meetingDay?.trim() || getWeekdayNameYMD(cycleStartDate);
+
   const [group] = await tx
     .insert(groups)
     .values({
@@ -282,29 +370,28 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
       block: input.block.trim(),
       panchayat: input.panchayat.trim(),
       village: input.village?.trim() || input.panchayat.trim(),
-      stampValue: input.stampValue ?? 50,
-      maxStampsPerMember: input.maxStampsPerMember ?? 5,
-      maxLoanAmount: input.maxLoanAmount ?? 50000,
-      approvalRequired: input.approvalRequired ?? true,
-      monthlyInterestRate: input.monthlyInterestRate ?? '0.0200',
+      tola: input.tola?.trim() || null,
+      stampValue: input.stampValue ?? defaultStampVal,
+      maxStampsPerMember: input.maxStampsPerMember ?? defaultMaxStamps,
+      maxLoanAmount: resolvedMaxLoan,
+      approvalRequired: input.approvalRequired ?? defaultApproval,
+      monthlyInterestRate: input.monthlyInterestRate ?? defaultInterest,
       repaymentStampRate: input.repaymentStampRate ?? '0.0200',
-      meetingDay: input.meetingDay || 'Monday',
+      meetingDay: resolvedMeetingDay,
     })
     .returning();
 
-  // Create Cycle starting today
-  const durationWeeks = input.durationWeeks ?? 52;
-  const cycleNo = input.cycleNo ?? 1;
-  const today = new Date().toISOString().slice(0, 10);
-  const nextYear = new Date(Date.now() + (durationWeeks * 7 - 1) * 86400 * 1000).toISOString().slice(0, 10);
-  await tx.insert(cycles).values({
-    groupId: group.id,
-    cycleNo,
-    startDate: today,
-    endDate: nextYear,
-    durationWeeks,
-    isCurrent: true,
-  });
+  const [createdCycle] = await tx
+    .insert(cycles)
+    .values({
+      groupId: group.id,
+      cycleNo,
+      startDate: cycleStartDate,
+      endDate: cycleEndDate,
+      durationWeeks,
+      isCurrent: true,
+    })
+    .returning();
 
   // Seed standard loan shapes
   await tx.insert(loanShapes).values(DEFAULT_SHAPES.map((s) => ({ ...s, groupId: group.id })));
@@ -327,7 +414,14 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
     operatorUser = { id: user.id, username: user.username, fullName: user.fullName };
   }
 
-  return { group, operator: operatorUser };
+  return {
+    group,
+    cycle: {
+      ...createdCycle,
+      currentWeek: currentCycleWeek(cycleStartDate, durationWeeks, today),
+    },
+    operator: operatorUser,
+  };
 }
 
 export type UpdateShgShapeInput = {
@@ -355,6 +449,7 @@ export async function updateAdminGroup(
     block: string;
     panchayat: string;
     village: string;
+    tola: string;
     stampValue: number;
     maxStampsPerMember: number;
     maxLoanAmount: number;
@@ -384,6 +479,7 @@ export async function updateAdminGroup(
   if (patch.block !== undefined) groupUpdates.block = String(patch.block).trim();
   if (patch.panchayat !== undefined) groupUpdates.panchayat = String(patch.panchayat).trim();
   if (patch.village !== undefined) groupUpdates.village = patch.village ? String(patch.village).trim() : null;
+  if (patch.tola !== undefined) groupUpdates.tola = patch.tola ? String(patch.tola).trim() : null;
 
   if (patch.stampValue !== undefined) {
     const val = Math.round(Number(patch.stampValue));
@@ -541,6 +637,7 @@ export async function deleteAdminGroup(tx: Db, groupId: string, confirmName?: st
   await tx.delete(repayments).where(eq(repayments.groupId, groupId));
   await tx.delete(loans).where(eq(loans.groupId, groupId));
   await tx.delete(deposits).where(eq(deposits.groupId, groupId));
+  await tx.delete(memberCycle).where(eq(memberCycle.groupId, groupId));
   await tx.delete(members).where(eq(members.groupId, groupId));
   await tx.delete(loanShapes).where(eq(loanShapes.groupId, groupId));
   await tx.delete(cycles).where(eq(cycles.groupId, groupId));
@@ -598,6 +695,8 @@ export async function addMemberToGroup(tx: Db, groupId: string, input: CreateMem
     })
     .returning();
 
+  await ensureMemberCycleRows(tx, groupId);
+
   return member;
 }
 
@@ -652,6 +751,10 @@ export async function bulkImportMembers(tx: Db, groupId: string, rows: Record<st
     } catch (err: any) {
       results.errors.push({ row: i + 1, error: err.message || 'Insert error', data: r });
     }
+  }
+
+  if (results.imported > 0) {
+    await ensureMemberCycleRows(tx, groupId);
   }
 
   return results;

@@ -43,6 +43,34 @@
       "when": 1793320000000,
       "tag": "0005_deposit_items_approval",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795441145773,
+      "tag": "0006_worthless_hardball",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795445726000,
+      "tag": "0007_cycles_totals",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795446462000,
+      "tag": "0008_member_cycle_and_balance",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795453200000,
+      "tag": "0009_cycle_loan_and_repayment_splits",
+      "breakpoints": true
     }
   ]
 }
