@@ -16,7 +16,6 @@ import {
   RotateCcw,
   Save,
   Search,
-  ShieldAlert,
   Trash2,
   User,
   Users,
@@ -429,11 +428,6 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
   const formatRupees = (val: number = 0) =>
     new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(val);
 
-  const formatInterestRate = (rate?: string | number | null) => {
-    const pct = Number(rate ?? 0.02) * 100;
-    return `${pct.toFixed(2).replace(/\.?0+$/, '')}% / mo`;
-  };
-
   const activeFiltersCount = [selectedState, selectedDistrict, selectedBlock, selectedPanchayat, searchQuery].filter(
     Boolean,
   ).length;
@@ -639,11 +633,11 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                 <tr className="bg-slate-50/80 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <th className="py-4 px-6">SHG Details</th>
                   <th className="py-4 px-4">Location (Hierarchy)</th>
-                  <th className="py-4 px-4">Cycle & Meeting</th>
+                  <th className="py-4 px-4">Current Cycle</th>
                   <th className="py-4 px-4 text-center">Members</th>
                   <th className="py-4 px-4 text-right">Total Savings</th>
                   <th className="py-4 px-4 text-right">Active Loan</th>
-                  <th className="py-4 px-4">Validation & Rules</th>
+                  <th className="py-4 px-4 text-right">Loan Outstanding</th>
                   <th className="py-4 px-6 text-center">Action</th>
                 </tr>
               </thead>
@@ -727,21 +721,13 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                         </div>
                       </td>
 
-                      {/* Validation & Rules */}
-                      <td className="py-4 px-4">
-                        <div className="space-y-1">
-                          <div className="text-[11px] text-slate-600">
-                            Max: <span className="font-bold text-slate-800">{formatRupees(g.maxLoanAmount)}</span>
-                          </div>
-                          {g.approvalRequired ? (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                              <ShieldAlert className="w-2.5 h-2.5" /> Approval Req.
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                              <CheckCircle2 className="w-2.5 h-2.5" /> Auto-approve
-                            </span>
-                          )}
+                      {/* Loan Outstanding */}
+                      <td className="py-4 px-4 text-right">
+                        <div className="font-bold text-slate-900">
+                          {formatRupees(g.currentCycle?.totalOutstanding ?? g.activeLoanAmount ?? 0)}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-normal">
+                          {g.currentCycle?.totalNumberOfLoans ?? g.activeLoanCount ?? 0} active loans
                         </div>
                       </td>
 
@@ -1132,42 +1118,6 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                 ) : (
                   /* ==================== READ-ONLY INSPECT VIEW ==================== */
                   <>
-                    {/* Governance & Rules Pill Bar */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                        <div className="text-[10px] text-slate-500 uppercase font-semibold">Savings Stamp</div>
-                        <div className="text-base font-bold text-slate-900 mt-0.5">₹{groupDetail.stampValue}</div>
-                        <div className="text-[10px] text-slate-400">
-                          Max {groupDetail.maxStampsPerMember}/meeting
-                        </div>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                        <div className="text-[10px] text-slate-500 uppercase font-semibold">Max Loan Limit</div>
-                        <div className="text-base font-bold text-purple-700 mt-0.5">
-                          {formatRupees(groupDetail.maxLoanAmount)}
-                        </div>
-                        <div className="text-[10px] text-slate-400">Per disbursement</div>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                        <div className="text-[10px] text-slate-500 uppercase font-semibold">Interest Rate</div>
-                        <div className="text-base font-bold text-indigo-700 mt-0.5">
-                          {formatInterestRate(groupDetail.monthlyInterestRate)}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          Repay stamp: {formatInterestRate(groupDetail.repaymentStampRate ?? groupDetail.monthlyInterestRate).replace(' / mo', '')}
-                        </div>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                        <div className="text-[10px] text-slate-500 uppercase font-semibold">Approvals</div>
-                        <div className="text-sm font-bold text-slate-900 mt-1">
-                          {groupDetail.approvalRequired ? 'Mandatory' : 'Auto-approve'}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {groupDetail.approvalRequired ? 'Admin signed' : 'Immediate'}
-                        </div>
-                      </div>
-                    </div>
-
                     {/* Cycle Financial Summary (from cycles table) */}
                     {groupDetail.currentCycle && (
                       <div className="bg-emerald-50/60 rounded-2xl p-4 border border-emerald-200/80 space-y-3">
@@ -1267,41 +1217,6 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                                     : 'No login recorded'}
                                 </div>
                               </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Configured Stamp Shapes */}
-                    <div>
-                      <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2.5">
-                        Configured Loan Shapes
-                      </h4>
-                      {!groupDetail.shapes || groupDetail.shapes.length === 0 ? (
-                        <div className="p-3 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-center text-xs text-slate-400">
-                          No loan shapes configured.
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-2">
-                          {groupDetail.shapes.map((s) => (
-                            <div
-                              key={s.code}
-                              className={`px-3 py-1.5 rounded-xl border bg-white shadow-2xs flex items-center gap-2 ${
-                                s.isActive === false ? 'border-slate-200 opacity-50' : 'border-slate-200'
-                              }`}
-                            >
-                              <span
-                                className="w-3 h-3 rounded-full shrink-0"
-                                style={{ backgroundColor: s.color || '#0d9488' }}
-                              ></span>
-                              <span className="text-xs font-semibold text-slate-800">{s.name}</span>
-                              <span className="text-xs font-bold text-slate-900">₹{s.value}</span>
-                              {s.isActive === false && (
-                                <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 rounded">
-                                  Disabled
-                                </span>
-                              )}
                             </div>
                           ))}
                         </div>

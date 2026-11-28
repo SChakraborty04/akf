@@ -68,6 +68,29 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
   const [shgPage, setShgPage] = useState<number>(1);
   const [shgPageSize, setShgPageSize] = useState<number>(10);
 
+  const activeFiltersCount = [
+    selectedState,
+    selectedDistrict,
+    selectedBlock,
+    selectedPanchayat,
+    fromDate,
+    toDate,
+    statusFilter !== 'all' ? statusFilter : '',
+    searchQuery.trim(),
+  ].filter(Boolean).length;
+
+  const handleResetFilters = () => {
+    setSelectedState('');
+    setSelectedDistrict('');
+    setSelectedBlock('');
+    setSelectedPanchayat('');
+    setFromDate('');
+    setToDate('');
+    setStatusFilter('all');
+    setSearchQuery('');
+    setShgPage(1);
+  };
+
   // Initial SHG List Data State
   const [loadingShgs, setLoadingShgs] = useState<boolean>(true);
   const [allShgs, setAllShgs] = useState<SHGGroup[]>([]);
@@ -711,20 +734,17 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                 </div>
 
                 <button
-                  onClick={() => {
-                    setSelectedState('');
-                    setSelectedDistrict('');
-                    setSelectedBlock('');
-                    setSelectedPanchayat('');
-                    setFromDate('');
-                    setToDate('');
-                    setStatusFilter('all');
-                    setSearchQuery('');
-                  }}
-                  className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                  type="button"
+                  onClick={handleResetFilters}
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                    activeFiltersCount > 0
+                      ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 shadow-xs'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:text-rose-700 hover:bg-rose-50 hover:border-rose-200'
+                  }`}
                   title="Reset Filters"
                 >
-                  <RotateCcw className="w-4 h-4" />
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Filters{activeFiltersCount > 0 ? ` (${activeFiltersCount})` : ''}</span>
                 </button>
               </div>
             </div>
@@ -850,7 +870,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
           {/* ========================================================================= */}
           {!selectedShg && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between px-1">
+              <div className="bg-white rounded-2xl px-5 py-4 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
                     Self Help Groups ({displayedShgs.length} Accessible)
@@ -875,6 +895,16 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                       ? 'No SHGs currently have pending transactions awaiting verification.'
                       : 'No SHGs matched the selected location or search criteria.'}
                   </p>
+                  {activeFiltersCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetFilters}
+                      className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset Filters</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
@@ -1114,18 +1144,18 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-right">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-                      Box Cash Balance
-                    </span>
-                    <span className="text-base font-black text-emerald-700 font-mono">
-                      {formatRupees(weeklyFinanceData?.currentBoxAmount ?? 0)}
-                    </span>
-                  </div>
-                  <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-right">
-                    <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
                       Loan Outstanding
                     </span>
                     <span className="text-base font-black text-slate-900 font-mono">
                       {formatRupees(weeklyFinanceData?.currentOutstandingAmount ?? 0)}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-right">
+                    <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
+                      Box Cash Balance
+                    </span>
+                    <span className="text-base font-black text-emerald-700 font-mono">
+                      {formatRupees(weeklyFinanceData?.currentBoxAmount ?? 0)}
                     </span>
                   </div>
                 </div>
@@ -1178,8 +1208,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                           <th className="py-3.5 px-4 text-center">No of Stamps</th>
                           <th className="py-3.5 px-4 text-right">Loan Disbursed</th>
                           <th className="py-3.5 px-4 text-right">Re-Payment</th>
-                          <th className="py-3.5 px-4 text-right">Box Amount</th>
                           <th className="py-3.5 px-4 text-right">Outstanding Amount</th>
+                          <th className="py-3.5 px-4 text-right">Box Amount</th>
                           <th className="py-3.5 px-4 text-center">Approved (x/{weeklyFinanceData?.totalMembers ?? 0})</th>
                           <th className="py-3.5 px-4 text-center">Action</th>
                         </tr>
@@ -1226,11 +1256,11 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
                                 {formatRupees(week.repayment)}
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-black text-slate-900 bg-slate-50/50">
-                                {formatRupees(week.boxAmount)}
-                              </td>
                               <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
                                 {formatRupees(week.outstandingAmount)}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono font-black text-slate-900 bg-slate-50/50">
+                                {formatRupees(week.boxAmount)}
                               </td>
                               <td className="py-3.5 px-4 text-center">
                                 <span
@@ -1381,8 +1411,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                           <th className="py-3.5 px-4 text-center">No of Stamps</th>
                           <th className="py-3.5 px-4 text-right">Loan Disbursed</th>
                           <th className="py-3.5 px-4 text-right">Re-Payment</th>
-                          <th className="py-3.5 px-4 text-right">Balance Amount</th>
                           <th className="py-3.5 px-4 text-right">Outstanding Amount</th>
+                          <th className="py-3.5 px-4 text-right">Balance Amount</th>
                           <th className="py-3.5 px-4 text-center">Status</th>
                           <th className="py-3.5 px-4 text-center">Actions</th>
                         </tr>
@@ -1434,11 +1464,11 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
                                 {formatRupees(m.repayment)}
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-black text-slate-800 bg-slate-50/40">
-                                {formatRupees(m.balanceAmount)}
-                              </td>
                               <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
                                 {formatRupees(m.outstandingAmount)}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono font-black text-slate-800 bg-slate-50/40">
+                                {formatRupees(m.balanceAmount)}
                               </td>
                               <td className="py-3.5 px-4 text-center">
                                 {isApproved ? (
@@ -1574,8 +1604,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                           <th className="py-3.5 px-4 text-center">No of Stamps</th>
                           <th className="py-3.5 px-4 text-right">Loan Disbursed</th>
                           <th className="py-3.5 px-4 text-right">Re-Payment</th>
-                          <th className="py-3.5 px-4 text-right">Balance Amount</th>
                           <th className="py-3.5 px-4 text-right">Outstanding Amount</th>
+                          <th className="py-3.5 px-4 text-right">Balance Amount</th>
                           <th className="py-3.5 px-4 text-center">Status</th>
                         </tr>
                       </thead>
@@ -1605,11 +1635,11 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                             <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
                               {formatRupees(h.repayment)}
                             </td>
-                            <td className="py-3.5 px-4 text-right font-mono font-black text-slate-900 bg-slate-50/40">
-                              {formatRupees(h.balanceAmount)}
-                            </td>
                             <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
                               {formatRupees(h.outstandingAmount)}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono font-black text-slate-900 bg-slate-50/40">
+                              {formatRupees(h.balanceAmount)}
                             </td>
                             <td className="py-3.5 px-4 text-center">
                               {h.approvalStatus === 'approved' ? (
