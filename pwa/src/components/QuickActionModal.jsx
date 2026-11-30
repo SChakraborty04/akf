@@ -103,13 +103,18 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     setMemberStamps(initialStamps);
 
     if (members.length > 0) {
-      setSelectedMemberId(members[0].id);
+      if (defaultMode === 'repayment') {
+        const borrower = members.find((m) => Number(m.cycleStats?.totalOutstanding ?? 0) > 0);
+        setSelectedMemberId(borrower?.id || members[0].id);
+      } else {
+        setSelectedMemberId(members[0].id);
+      }
     } else {
       setSelectedMemberId('');
     }
   }, [defaultMode, isOpen, members, meetingDay, depositedWeeks]);
 
-  // Auto-select first active loan when member changes in repayment mode
+  // Keep optional audit loanId aligned if the member happens to have an active loan row
   useEffect(() => {
     if (mode === 'repayment' && selectedMemberId) {
       const memberActiveLoans = loans.filter(
@@ -126,13 +131,26 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   if (!isOpen) return null;
 
   const currentMember = members.find((m) => m.id === selectedMemberId);
+  const cs = currentMember?.cycleStats;
+  const hasCycleStats = Boolean(cs);
   const memberActiveLoans = loans.filter(
     (l) => l.memberId === selectedMemberId && l.status?.toLowerCase() === 'active'
   );
   const currentLoan = loans.find((l) => l.id === selectedLoanId);
-  const currentLoanDetails = currentLoan
-    ? calculateLoanDetails(currentLoan, repayments, date, language)
-    : null;
+  const fallbackLoanDetails =
+    !hasCycleStats && currentLoan
+      ? calculateLoanDetails(currentLoan, repayments, date, language)
+      : null;
+
+  const repaymentTotalOutstanding = hasCycleStats
+    ? Math.max(0, Number(cs.totalOutstanding ?? 0))
+    : Number(fallbackLoanDetails?.totalDue ?? 0);
+  const repaymentInterestOutstanding = hasCycleStats
+    ? Math.max(0, Number(cs.interestOutstanding ?? 0))
+    : Number(fallbackLoanDetails?.unpaidAccruedInterest ?? 0);
+  const repaymentPrincipalOutstanding = hasCycleStats
+    ? Math.max(0, repaymentTotalOutstanding - repaymentInterestOutstanding)
+    : Number(fallbackLoanDetails?.remainingPrincipal ?? 0);
   const isSelectedWeekDeposited = Boolean(date && depositedWeeks.has(getMondayOfWeekYMD(date)));
   const depositBlocked = mode === 'deposit' && (depositsPaused || isSelectedWeekDeposited);
 
@@ -231,6 +249,15 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     if (mode === nextMode) return;
     setMode(nextMode);
     setAddedStamps([]);
+    if (nextMode === 'repayment' && members.length > 0) {
+      const curOut = Number(
+        members.find((m) => m.id === selectedMemberId)?.cycleStats?.totalOutstanding ?? 0
+      );
+      if (curOut <= 0) {
+        const borrower = members.find((m) => Number(m.cycleStats?.totalOutstanding ?? 0) > 0);
+        if (borrower) setSelectedMemberId(borrower.id);
+      }
+    }
   };
 
   const handleCancelClose = () => {
@@ -241,8 +268,29 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   const totalStampsValue = addedStamps.reduce((sum, st) => sum + Number(st.value || 0), 0);
 
   const repaymentWaterfall =
-    mode === 'repayment' && currentLoan && totalStampsValue > 0
-      ? processRepaymentWaterfall(currentLoan, repayments, totalStampsValue, date)
+    mode === 'repayment' && repaymentTotalOutstanding > 0 && totalStampsValue > 0
+      ? hasCycleStats
+        ? (() => {
+            const interestDeducted = Math.min(totalStampsValue, repaymentInterestOutstanding);
+            const remAfterInt = Math.max(0, totalStampsValue - interestDeducted);
+            const principalDeducted = Math.min(repaymentPrincipalOutstanding, remAfterInt);
+            const excess = Math.max(0, totalStampsValue - repaymentTotalOutstanding);
+            const newTotalOutstanding = Math.max(
+              0,
+              repaymentTotalOutstanding - (interestDeducted + principalDeducted)
+            );
+            return {
+              amountPaid: totalStampsValue,
+              interestDeducted,
+              principalDeducted,
+              excess,
+              newTotalOutstanding,
+              willBeFullyPaid: excess === 0 && newTotalOutstanding <= 0,
+            };
+          })()
+        : currentLoan
+          ? processRepaymentWaterfall(currentLoan, repayments, totalStampsValue, date)
+          : null
       : null;
 
   // Form Submission with complete negative/positive toast validations
@@ -305,12 +353,18 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
           toast.error(t('errSelectMember'));
           return;
         }
-        if (!selectedLoanId) {
-          toast.error(t('errSelectActiveLoan'));
+        if (repaymentTotalOutstanding <= 0) {
+          toast.error(t('noActiveLoansForMember'));
           return;
         }
         if (addedStamps.length === 0 || totalStampsValue <= 0) {
           toast.error(t('errAddRepaymentStamp'));
+          return;
+        }
+        if (totalStampsValue > repaymentTotalOutstanding) {
+          toast.error(
+            t('errOverpaymentExceeded').replace('{limit}', formatCurrency(repaymentTotalOutstanding))
+          );
           return;
         }
       }
@@ -360,7 +414,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
         toast.success(result?.isOffline ? t('loanSavedOffline') : t('loanSuccess'));
       } else if (mode === 'repayment') {
         result = await addRepayment({
-          loanId: selectedLoanId,
+          loanId: selectedLoanId || undefined,
           memberId: selectedMemberId,
           memberName: currentMember?.name || t('defaultMemberLabel'),
           amountPaid: totalStampsValue,
@@ -880,58 +934,43 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                         <option value="" disabled>
                           {t('selectMemberPrompt')}
                         </option>
-                        {members.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name} ({m.hhNo})
-                          </option>
-                        ))}
+                        {members.map((m) => {
+                          const mDue = Number(m.cycleStats?.totalOutstanding ?? 0);
+                          return (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.hhNo}){mDue > 0 ? ` — ${t('dueLabel')}: ${formatCurrency(mDue)}` : ''}
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
 
-                    {/* Loan Dropdown for Selected Member */}
+                    {/* Member Cycle Loan Balance Summary for Selected Member */}
                     {selectedMemberId && (
                       <div>
-                        <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center space-x-1.5">
-                          <HandCoins className="w-3.5 h-3.5 text-cyan-700" />
-                          <span>
-                            {t('selectLoan')} <span className="text-rose-500">*</span>
-                          </span>
-                        </label>
-
-                        {memberActiveLoans.length === 0 ? (
+                        {repaymentTotalOutstanding <= 0 ? (
                           <div className="text-xs text-amber-800 bg-amber-50 p-3 rounded-xl border border-amber-200 flex items-center space-x-2">
                             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
                             <span>{t('noActiveLoansForMember')}</span>
                           </div>
                         ) : (
-                          <select
-                            value={selectedLoanId}
-                            onChange={(e) => setSelectedLoanId(e.target.value)}
-                            className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-cyan-600 focus:outline-none font-bold text-slate-800"
-                          >
-                            {memberActiveLoans.map((loan) => (
-                              <option key={loan.id} value={loan.id}>
-                                {t('loanNumberPrefix')}{loan.id.slice(-4)} - {formatCurrency(loan.principalAmount)} (
-                                {loan.date})
-                              </option>
-                            ))}
-                          </select>
-                        )}
-
-                        {currentLoanDetails && (
-                          <div className="mt-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs space-y-1">
-                            <div className="flex justify-between">
-                              <span className="text-slate-500">
-                                {t('unpaidInterest')} ({repaymentPctLabel}{t('perMonthShort')}):
-                              </span>
-                              <span className="font-bold text-rose-600">
-                                {formatCurrency(currentLoanDetails.unpaidAccruedInterest)}
+                          <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs space-y-1.5">
+                            <div className="flex justify-between items-center pb-1 border-b border-slate-200/70">
+                              <span className="font-bold text-slate-700">{t('totalLoanOutstandingLabel')}:</span>
+                              <span className="font-black text-slate-900">
+                                {formatCurrency(repaymentTotalOutstanding)}
                               </span>
                             </div>
                             <div className="flex justify-between">
-                              <span className="text-slate-500">{t('remainingPrincipal')}:</span>
+                              <span className="text-slate-500">{t('unpaidInterest')}:</span>
+                              <span className="font-bold text-rose-600">
+                                {formatCurrency(repaymentInterestOutstanding)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-slate-500">{t('principalOutstandingLabel')}:</span>
                               <span className="font-black text-slate-800">
-                                {formatCurrency(currentLoanDetails.remainingPrincipal)}
+                                {formatCurrency(repaymentPrincipalOutstanding)}
                               </span>
                             </div>
                           </div>
@@ -940,7 +979,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                     )}
 
                     {/* Shapes Legend (2% repayment values) */}
-                    {selectedMemberId && selectedLoanId && (
+                    {selectedMemberId && repaymentTotalOutstanding > 0 && (
                       <div className="bg-cyan-50/60 border border-cyan-200/80 rounded-2xl p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-extrabold text-cyan-900 uppercase tracking-wide truncate">
@@ -986,7 +1025,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                     )}
 
                     {/* Add Stamp Section for Repayment */}
-                    {selectedMemberId && selectedLoanId && (
+                    {selectedMemberId && repaymentTotalOutstanding > 0 && (
                       <div className="space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-extrabold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
@@ -1099,6 +1138,14 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                 </span>
                               )}
                             </div>
+                            {repaymentWaterfall.excess > 0 && (
+                              <div className="bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center space-x-1.5">
+                                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {t('overpaymentWarning').replace('{excess}', formatCurrency(repaymentWaterfall.excess))}
+                                </span>
+                              </div>
+                            )}
                             <div className="grid grid-cols-2 gap-2 pt-1">
                               <div className="bg-white p-2 rounded-xl border border-slate-200">
                                 <span className="text-[10px] text-slate-400 block font-semibold">

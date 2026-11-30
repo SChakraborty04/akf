@@ -14,13 +14,17 @@ const formatAcres = (value: string | null): string | null => {
 
 export function serializeMemberCycle(mc?: MemberCycleRow | null) {
   if (!mc) return null;
+  const totalOutstanding = Number(mc.totalOutstanding ?? 0);
+  const interestOutstanding = Number(mc.interestOutstanding ?? 0);
   return {
     cycleId: mc.cycleId,
     totalDeposit: mc.totalDeposit,
     totalStamps: mc.totalStamps,
     totalNumberOfLoans: mc.totalNumberOfLoans,
     totalLoan: mc.totalLoan,
-    totalOutstanding: mc.totalOutstanding,
+    totalOutstanding,
+    interestOutstanding,
+    principalOutstanding: Math.max(0, totalOutstanding - interestOutstanding),
     totalRepaymentsPrincipal: mc.totalRepaymentsPrincipal,
     totalRepaymentsInterest: mc.totalRepaymentsInterest,
     totalRepaid: mc.totalRepaymentsPrincipal + mc.totalRepaymentsInterest,
@@ -122,7 +126,7 @@ export async function getMemberDetail(db: Db, groupId: string, memberId: string)
     overview: {
       totalSavings: mcRow?.totalDeposit ?? 0,
       totalStamps: mcRow?.totalStamps ?? 0,
-      activeLoanPrincipal: mcRow?.totalOutstanding ?? 0,
+      activeLoanPrincipal: Math.max(0, (mcRow?.totalOutstanding ?? 0) - (mcRow?.interestOutstanding ?? 0)),
       activeLoanCount: loanCount.activeCount,
       totalLoanCount: mcRow?.totalNumberOfLoans ?? 0,
       totalLoan: mcRow?.totalLoan ?? 0,

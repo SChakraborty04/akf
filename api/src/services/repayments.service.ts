@@ -1,18 +1,12 @@
 import { and, count, desc, eq, gte, inArray, lte, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { loanShapes, loans, members, repaymentStamps, repayments } from '../db/schema';
+import { loanShapes, loans, memberCycle, members, repaymentStamps, repayments } from '../db/schema';
 import { assertDateAllowed } from '../lib/dates';
 import { notFound, unprocessable } from '../lib/errors';
-import {
-  calculateLoanDetails,
-  processRepaymentWaterfall,
-  repaymentStampValue,
-  type LoanDetails,
-  type Waterfall,
-} from '../lib/interest';
+import { repaymentStampValue } from '../lib/interest';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import type { WriteCtx } from './deposits.service';
-import { getCurrentCycle, getGroupRow } from './group.service';
+import { getCurrentCycle, getGroupRow, type CycleRow } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
 import { applyCycleDelta } from './cycle-totals.service';
 import { paidTotalsByLoan, totalsOf } from './loan-queries';
@@ -20,8 +14,9 @@ import { paidTotalsByLoan, totalsOf } from './loan-queries';
 export type RepaymentFilters = { from?: string; to?: string; memberId?: string; loanId?: string };
 
 export type RepaymentInput = {
-  loanId: string;
-  /** Optional; when sent it must match the loan's borrower. */
+  /** Optional audit link to a loan row; debt balances are fetched from `member_cycle`. */
+  loanId?: string;
+  /** Target borrower; required if `loanId` is omitted. */
   memberId?: string;
   date?: string;
   clientId?: string;
@@ -67,6 +62,7 @@ const selectCols = {
   loanId: repayments.loanId,
   loanNo: loans.loanNo,
   loanPrincipal: loans.principalAmount,
+  cycleId: repayments.cycleId,
   memberId: repayments.memberId,
   memberName: members.name,
   hhNo: members.hhNo,
@@ -79,26 +75,55 @@ const selectCols = {
   createdAt: repayments.createdAt,
 };
 
-async function hydrate(db: Db, rows: { id: string; loanId: string; loanPrincipal: number }[] & Record<string, any>[]) {
-  const [stamps, totals] = await Promise.all([
+async function hydrate(
+  db: Db,
+  rows: ({ id: string; loanId: string | null; loanPrincipal: number | null; cycleId: string | null; memberId: string } & Record<string, any>)[],
+) {
+  const cycleIds = [...new Set(rows.map((r) => r.cycleId).filter((id): id is string => Boolean(id)))];
+  const memberIds = [...new Set(rows.map((r) => r.memberId))];
+  const [stamps, totals, mcRows] = await Promise.all([
     loadRepaymentStamps(db, rows.map((r) => r.id)),
-    paidTotalsByLoan(db, [...new Set(rows.map((r) => r.loanId))]),
+    paidTotalsByLoan(db, [...new Set(rows.map((r) => r.loanId).filter((id): id is string => Boolean(id)))]),
+    cycleIds.length > 0 && memberIds.length > 0
+      ? db
+          .select({
+            cycleId: memberCycle.cycleId,
+            memberId: memberCycle.memberId,
+            totalOutstanding: memberCycle.totalOutstanding,
+            interestOutstanding: memberCycle.interestOutstanding,
+          })
+          .from(memberCycle)
+          .where(and(inArray(memberCycle.cycleId, cycleIds), inArray(memberCycle.memberId, memberIds)))
+      : Promise.resolve([]),
   ]);
-  return rows.map(({ loanPrincipal, ...r }) => ({
-    ...r,
-    stamps: stamps.get(r.id) ?? [],
-    // Current outstanding principal of the loan (PWA "Remaining Principal" banner).
-    loanRemainingPrincipal: Math.max(0, loanPrincipal - totalsOf(totals, r.loanId).principal),
-  }));
+
+  const mcMap = new Map(mcRows.map((mc) => [`${mc.cycleId}:${mc.memberId}`, mc]));
+
+  return rows.map(({ loanPrincipal, ...r }) => {
+    const mc = r.cycleId ? mcMap.get(`${r.cycleId}:${r.memberId}`) : undefined;
+    const mcRemainingPrincipal = mc
+      ? Math.max(0, Number(mc.totalOutstanding ?? 0) - Number(mc.interestOutstanding ?? 0))
+      : null;
+    const fallbackLoanRem =
+      r.loanId && loanPrincipal !== null ? Math.max(0, loanPrincipal - totalsOf(totals, r.loanId).principal) : 0;
+
+    return {
+      ...r,
+      loanRef: r.loanNo ? `L-${String(r.loanNo).padStart(4, '0')}` : undefined,
+      stamps: stamps.get(r.id) ?? [],
+      // Authoritative remaining principal from member_cycle (fallback to loan if mc row unavailable).
+      loanRemainingPrincipal: mcRemainingPrincipal ?? fallbackLoanRem,
+    };
+  });
 }
 
-/** Pass `page` = undefined to return everything (offline snapshot). */
+/** Pass `page` = undefined to return every repayment (offline snapshot). */
 export async function listRepayments(db: Db, groupId: string, filters: RepaymentFilters, page?: PageQuery) {
   const w = where(groupId, filters);
   const base = db
     .select(selectCols)
     .from(repayments)
-    .innerJoin(loans, eq(loans.id, repayments.loanId))
+    .leftJoin(loans, eq(loans.id, repayments.loanId))
     .innerJoin(members, eq(members.id, repayments.memberId))
     .where(w)
     .orderBy(desc(repayments.date), desc(repayments.createdAt));
@@ -127,7 +152,7 @@ export async function getRepayment(db: Db, groupId: string, id: string) {
   const rows = await db
     .select(selectCols)
     .from(repayments)
-    .innerJoin(loans, eq(loans.id, repayments.loanId))
+    .leftJoin(loans, eq(loans.id, repayments.loanId))
     .innerJoin(members, eq(members.id, repayments.memberId))
     .where(and(eq(repayments.groupId, groupId), eq(repayments.id, id)))
     .limit(1);
@@ -144,51 +169,103 @@ export async function findRepaymentByClientId(db: Db, groupId: string, clientId:
   return row ? getRepayment(db, groupId, row.id) : null;
 }
 
+type CycleDebtDetails = {
+  totalOutstanding: number;
+  interestOutstanding: number;
+  principalOutstanding: number;
+  unpaidAccruedInterest: number;
+  remainingPrincipal: number;
+  totalDue: number;
+  isPaid: boolean;
+};
+
+type CycleWaterfall = {
+  amountPaid: number;
+  interestDeducted: number;
+  principalDeducted: number;
+  newInterestOutstanding: number;
+  newRemainingPrincipal: number;
+  newTotalOutstanding: number;
+  willBeFullyPaid: boolean;
+  excess: number;
+};
+
 type Prepared = {
-  loan: typeof loans.$inferSelect;
+  loan: typeof loans.$inferSelect | null;
+  cycle: CycleRow;
   group: Awaited<ReturnType<typeof getGroupRow>>;
+  memberId: string;
   memberName: string;
   date: string;
   stamps: { shapeId: string; code: string; name: string; value: number }[];
   amount: number;
-  details: LoanDetails;
-  waterfall: Waterfall;
+  details: CycleDebtDetails;
+  waterfall: CycleWaterfall;
 };
 
 /**
- * Validates a repayment against the loan's current state and computes the
- * interest-first split. Shared by preview (read-only) and create (locks the
- * loan row so concurrent payments are serialised).
+ * Validates a repayment against the member's `member_cycle` balance (using
+ * `interest_outstanding` and `total_outstanding - interest_outstanding` for principal)
+ * and computes the interest-first waterfall. `loans` is only used optionally as an
+ * audit reference when `loanId` is provided.
+ * In `commit` mode, locks the `member_cycle` row with `FOR UPDATE`.
  */
 async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'preview' | 'commit'): Promise<Prepared> {
-  const lockedQuery = db
-    .select()
-    .from(loans)
-    .where(and(eq(loans.groupId, ctx.groupId), eq(loans.id, input.loanId)))
-    .limit(1);
-  const [loan] = await (mode === 'commit' ? lockedQuery.for('update') : lockedQuery);
-  if (!loan) throw notFound('Loan');
+  let loan: typeof loans.$inferSelect | null = null;
+  if (input.loanId) {
+    const [loanRow] = await db
+      .select()
+      .from(loans)
+      .where(and(eq(loans.groupId, ctx.groupId), eq(loans.id, input.loanId)))
+      .limit(1);
+    if (!loanRow) throw notFound('Loan');
+    if (input.memberId && input.memberId !== loanRow.memberId) {
+      throw unprocessable('This loan does not belong to the selected member', 'MEMBER_LOAN_MISMATCH');
+    }
+    loan = loanRow;
+  }
 
-  if (loan.status === 'paid') throw unprocessable('This loan is already fully paid', 'LOAN_ALREADY_PAID');
-  if (input.memberId && input.memberId !== loan.memberId) {
-    throw unprocessable('This loan does not belong to the selected member', 'MEMBER_LOAN_MISMATCH');
+  const resolvedMemberId = input.memberId ?? loan?.memberId;
+  if (!resolvedMemberId) {
+    throw unprocessable('Select a member for repayment', 'MEMBER_REQUIRED');
+  }
+
+  const [member] = await db
+    .select({ id: members.id, name: members.name })
+    .from(members)
+    .where(and(eq(members.groupId, ctx.groupId), eq(members.id, resolvedMemberId), eq(members.isActive, true)))
+    .limit(1);
+  if (!member) {
+    throw unprocessable('Unknown or inactive member', 'INVALID_MEMBER', { memberId: resolvedMemberId });
+  }
+
+  const cycle = await getCurrentCycle(db, ctx.groupId);
+  if (!cycle) {
+    throw unprocessable('No active cycle found for this group', 'NO_ACTIVE_CYCLE');
+  }
+
+  // Fetch authoritative outstanding balances from `member_cycle` (locked for concurrent writes in commit mode).
+  const mcQuery = db
+    .select()
+    .from(memberCycle)
+    .where(and(eq(memberCycle.cycleId, cycle.id), eq(memberCycle.memberId, member.id)))
+    .limit(1);
+  const [mc] = await (mode === 'commit' ? mcQuery.for('update') : mcQuery);
+
+  const totalOutstanding = Math.max(0, Number(mc?.totalOutstanding ?? 0));
+  const interestOutstanding = Math.max(0, Number(mc?.interestOutstanding ?? 0));
+  const principalOutstanding = Math.max(0, totalOutstanding - interestOutstanding);
+  const totalDue = interestOutstanding + principalOutstanding;
+
+  if (!mc || totalDue <= 0) {
+    throw unprocessable('This member has no outstanding loan balance', 'LOAN_ALREADY_PAID');
   }
 
   const date = input.date ?? ctx.today;
   assertDateAllowed(date, ctx.today);
-  if (date < loan.date) throw unprocessable('Repayment date cannot be before the loan date', 'DATE_BEFORE_LOAN', { loanDate: loan.date });
-
-  const [{ lastDate }] = await db
-    .select({ lastDate: sql<string | null>`max(${repayments.date})` })
-    .from(repayments)
-    .where(eq(repayments.loanId, loan.id));
-  if (lastDate && date < lastDate) {
-    throw unprocessable('Repayment date cannot be before the previous repayment', 'DATE_BEFORE_LAST_REPAYMENT', {
-      lastRepaymentDate: lastDate,
-    });
+  if (loan && date < loan.date) {
+    throw unprocessable('Repayment date cannot be before the loan date', 'DATE_BEFORE_LOAN', { loanDate: loan.date });
   }
-
-  const [member] = await db.select({ name: members.name }).from(members).where(eq(members.id, loan.memberId)).limit(1);
 
   const group = await getGroupRow(db, ctx.groupId);
   const codes = [...new Set(input.stamps.map((s) => s.shape))];
@@ -213,20 +290,53 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
   });
   const amount = stamps.reduce((sum, s) => sum + s.value, 0);
 
-  const totals = totalsOf(await paidTotalsByLoan(db, [loan.id]), loan.id);
-  const details = calculateLoanDetails(loan, totals, date);
-  const waterfall = processRepaymentWaterfall(details, amount);
+  // Interest-first waterfall based on `member_cycle.interest_outstanding` & `total_outstanding - interest_outstanding`
+  const interestDeducted = Math.min(amount, interestOutstanding);
+  const remainingAfterInterest = Math.max(0, amount - interestDeducted);
+  const principalDeducted = Math.min(principalOutstanding, remainingAfterInterest);
+  const newInterestOutstanding = Math.max(0, interestOutstanding - interestDeducted);
+  const newRemainingPrincipal = Math.max(0, principalOutstanding - principalDeducted);
+  const newTotalOutstanding = newInterestOutstanding + newRemainingPrincipal;
+  const excess = Math.max(0, amount - totalDue);
 
-  return { loan, group, memberName: member?.name ?? 'Member', date, stamps, amount, details, waterfall };
+  return {
+    loan,
+    cycle,
+    group,
+    memberId: member.id,
+    memberName: member.name,
+    date,
+    stamps,
+    amount,
+    details: {
+      totalOutstanding,
+      interestOutstanding,
+      principalOutstanding,
+      unpaidAccruedInterest: interestOutstanding,
+      remainingPrincipal: principalOutstanding,
+      totalDue,
+      isPaid: totalDue <= 0,
+    },
+    waterfall: {
+      amountPaid: amount,
+      interestDeducted,
+      principalDeducted,
+      newInterestOutstanding,
+      newRemainingPrincipal,
+      newTotalOutstanding,
+      willBeFullyPaid: excess === 0 && newTotalOutstanding <= 0,
+      excess,
+    },
+  };
 }
 
-/** Read-only "what would happen" for the repayment modal (unpaid interest, split, remaining principal). */
+/** Read-only "what would happen" for the repayment modal (interest_outstanding, remaining principal, waterfall split). */
 export async function previewRepayment(db: Db, ctx: WriteCtx, input: RepaymentInput) {
   const p = await prepare(db, ctx, input, 'preview');
   return {
-    loanId: p.loan.id,
-    loanNo: p.loan.loanNo,
-    memberId: p.loan.memberId,
+    loanId: p.loan?.id ?? null,
+    loanNo: p.loan?.loanNo ?? null,
+    memberId: p.memberId,
     memberName: p.memberName,
     date: p.date,
     stamps: p.stamps.map((s) => ({ shape: s.code, shapeName: s.name, value: s.value })),
@@ -240,8 +350,11 @@ export async function previewRepayment(db: Db, ctx: WriteCtx, input: RepaymentIn
 }
 
 /**
- * Record a repayment: interest first, remainder to principal; marks the loan
- * paid when principal reaches 0. Idempotent per `clientId`. Run in a transaction.
+ * Record a repayment atomically: fetches balances from `member_cycle`, clears
+ * `interest_outstanding` first then principal (`total_outstanding - interest_outstanding`),
+ * writes audit rows (`repayments`, `repayment_stamps`, `ledger_entries`), and updates
+ * `member_cycle` and `cycles` (adding both interest and principal to Cash in Box).
+ * Idempotent per `clientId`. Run inside a single database transaction.
  */
 export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInput) {
   if (input.clientId) {
@@ -252,7 +365,7 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
   const p = await prepare(tx, ctx, input, 'commit');
   if (p.stamps.length === 0 || p.amount <= 0) throw unprocessable('Add at least one repayment stamp', 'NO_STAMPS');
   if (p.waterfall.excess > 0) {
-    throw unprocessable('Payment exceeds the amount due on this loan', 'OVERPAYMENT', {
+    throw unprocessable('Payment exceeds the outstanding balance for this member', 'OVERPAYMENT', {
       amountPaid: p.amount,
       maxPayable: p.details.totalDue,
       unpaidInterest: p.details.unpaidAccruedInterest,
@@ -260,14 +373,13 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
     });
   }
 
-  const cycle = await getCurrentCycle(tx, ctx.groupId);
   const [repayment] = await tx
     .insert(repayments)
     .values({
       groupId: ctx.groupId,
-      loanId: p.loan.id,
-      memberId: p.loan.memberId,
-      cycleId: cycle?.id ?? null,
+      loanId: p.loan?.id ?? null,
+      memberId: p.memberId,
+      cycleId: p.cycle.id,
       clientId: input.clientId ?? null,
       date: p.date,
       amountPaid: p.amount,
@@ -282,8 +394,24 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
     .insert(repaymentStamps)
     .values(p.stamps.map((s, i) => ({ repaymentId: repayment.id, shapeId: s.shapeId, value: s.value, position: i })));
 
+  // Audit status update on `loans` table when member's balance is cleared or linked loan reaches 0
   if (p.waterfall.willBeFullyPaid) {
-    await tx.update(loans).set({ status: 'paid', closedOn: p.date }).where(eq(loans.id, p.loan.id));
+    await tx
+      .update(loans)
+      .set({ status: 'paid', closedOn: p.date })
+      .where(
+        and(
+          eq(loans.groupId, ctx.groupId),
+          eq(loans.memberId, p.memberId),
+          eq(loans.cycleId, p.cycle.id),
+          eq(loans.status, 'active'),
+        ),
+      );
+  } else if (p.loan && p.loan.status === 'active') {
+    const totals = totalsOf(await paidTotalsByLoan(tx, [p.loan.id]), p.loan.id);
+    if (p.loan.principalAmount - totals.principal <= 0) {
+      await tx.update(loans).set({ status: 'paid', closedOn: p.date }).where(eq(loans.id, p.loan.id));
+    }
   }
 
   await insertLedgerEntries(tx, [
@@ -292,39 +420,28 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
       type: 'repayment',
       amount: p.amount,
       date: p.date,
-      memberId: p.loan.memberId,
-      loanId: p.loan.id,
+      memberId: p.memberId,
+      loanId: p.loan?.id ?? null,
       repaymentId: repayment.id,
       description: `Loan Repayment - ${p.memberName} (Int: ₹${p.waterfall.interestDeducted}, Prin: ₹${p.waterfall.principalDeducted})`,
     },
   ]);
 
-  if (!p.loan.cycleId || p.loan.cycleId === repayment.cycleId) {
-    await applyCycleDelta(tx, ctx.groupId, repayment.cycleId, [
-      {
-        memberId: p.loan.memberId,
-        repaymentsPrincipal: p.waterfall.principalDeducted,
-        repaymentsInterest: p.waterfall.interestDeducted,
-        outstanding: -p.waterfall.principalDeducted,
-        cycleBalance: p.amount,
-      },
-    ]);
-  } else {
-    await applyCycleDelta(tx, ctx.groupId, repayment.cycleId, [
-      {
-        memberId: p.loan.memberId,
-        repaymentsPrincipal: p.waterfall.principalDeducted,
-        repaymentsInterest: p.waterfall.interestDeducted,
-        cycleBalance: p.amount,
-      },
-    ]);
-    await applyCycleDelta(tx, ctx.groupId, p.loan.cycleId, [
-      {
-        memberId: p.loan.memberId,
-        outstanding: -p.waterfall.principalDeducted,
-      },
-    ]);
-  }
+  // Atomically update `member_cycle` and `cycles`:
+  // - `member_cycle.interest_outstanding` reduced by interestDeducted
+  // - `member_cycle.total_outstanding` reduced by (interestDeducted + principalDeducted) = amountPaid
+  // - `cycles.total_outstanding` (group principal outstanding) reduced by principalDeducted
+  // - `cycles.current_balance` (Cash in Box) increased by amountPaid (both interest + principal paid)
+  await applyCycleDelta(tx, ctx.groupId, p.cycle.id, [
+    {
+      memberId: p.memberId,
+      repaymentsPrincipal: p.waterfall.principalDeducted,
+      repaymentsInterest: p.waterfall.interestDeducted,
+      outstanding: -p.waterfall.principalDeducted,
+      interestOutstanding: -p.waterfall.interestDeducted,
+      cycleBalance: p.amount,
+    },
+  ]);
 
   return { repayment: await getRepayment(tx, ctx.groupId, repayment.id), created: true };
 }

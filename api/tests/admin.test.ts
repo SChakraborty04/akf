@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { cycles, memberCycle } from '../src/db/schema';
 import { todayInTimezone } from '../src/lib/dates';
 import { createTestApp, PASSWORD } from './helpers';
@@ -835,8 +835,13 @@ describe('Admin MIS API Routes', () => {
     expect(grpRes.json.data.cycle.totalOutstanding).toBe(1500);
     expect(grpRes.json.data.cycle.currentBalance).toBe(-1100);
 
-    // 4. Repayment in same month (elapsed = 1 month => 2% interest on 1500 = ₹30)
-    // Stamp: 2 circle (2 * 20 = 40) + 1 pentagon (10) = ₹50 paid => ₹30 interest + ₹20 principal => outstanding 1480
+    // 4. Simulate DB interest accrual in member_cycle (interest_outstanding = 30 => total_outstanding = 1530)
+    // Repayment: 2 circle (40) + 1 pentagon (10) = ₹50 paid => ₹30 interest + ₹20 principal => outstanding 1480
+    await db
+      .update(memberCycle)
+      .set({ interestOutstanding: 30, totalOutstanding: 1530 })
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+
     const repRes = await request('/v1/repayments', {
       method: 'POST',
       token: opToken,
@@ -860,6 +865,7 @@ describe('Admin MIS API Routes', () => {
     expect(mcByMember.get(m1)?.totalLoan).toBe(1500);
     expect(mcByMember.get(m1)?.totalRepaymentsPrincipal).toBe(20);
     expect(mcByMember.get(m1)?.totalRepaymentsInterest).toBe(30);
+    expect(mcByMember.get(m1)?.interestOutstanding).toBe(0);
     expect(mcByMember.get(m1)?.totalOutstanding).toBe(1480);
     expect(mcByMember.get(m1)?.currentBalance).toBe(250);
 
@@ -1043,6 +1049,35 @@ describe('Admin MIS API Routes', () => {
     const m1Mis = misDetail.json.data.members.find((m: any) => m.id === m1);
     expect(m1Mis.cycleStats.totalDeposit).toBe(4100);
     expect(m1Mis.cycleStats.totalOutstanding).toBe(1700);
+    expect(misGroups.json.data.find((g: any) => g.id === base.groupId)?.currentCycle?.currentBalance).toBe(7000);
+
+    // Verify GET /admin/finance/weekly/:id also reflects imported Cash in Box (7000) & Outstanding (3500)
+    const weeklyBeforeRep = await request(`/admin/finance/weekly/${base.groupId}`, { token: adminToken });
+    expect(weeklyBeforeRep.status).toBe(200);
+    expect(weeklyBeforeRep.json.data.currentBoxAmount).toBe(7000);
+    expect(weeklyBeforeRep.json.data.currentOutstandingAmount).toBe(3500);
+
+    // Repayment (₹200 => 0 interest, 200 principal) reduces both member_cycle & cycles outstanding and increases Cash in Box
+    const liveRep = await request('/v1/repayments', {
+      method: 'POST',
+      token: opToken,
+      json: {
+        memberId: m1,
+        date: '2026-04-06',
+        stamps: [{ shape: 'sun' }], // 200
+      },
+    });
+    expect(liveRep.status).toBe(201);
+
+    const weeklyAfterRep = await request(`/admin/finance/weekly/${base.groupId}`, { token: adminToken });
+    expect(weeklyAfterRep.status).toBe(200);
+    expect(weeklyAfterRep.json.data.currentBoxAmount).toBe(7200);
+    expect(weeklyAfterRep.json.data.currentOutstandingAmount).toBe(3300);
+
+    const [mcAfterLiveRep] = await db.select().from(memberCycle).where(eq(memberCycle.memberId, m1));
+    expect(mcAfterLiveRep.totalOutstanding).toBe(1500);
+    const misGroupsAfter = await request('/admin/groups', { token: adminToken });
+    expect(misGroupsAfter.json.data.find((g: any) => g.id === base.groupId)?.currentCycle?.currentBalance).toBe(7200);
 
     // Verify GET /admin/bootstrap combines dashboard, groups, and locations in one call
     const bootstrapRes = await request('/admin/bootstrap', { token: adminToken });

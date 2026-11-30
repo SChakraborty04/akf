@@ -441,22 +441,23 @@ export function DataProvider({ children }) {
   const addRepayment = async ({ loanId, memberId, memberName, amountPaid, date, stamps }) => {
     const repaymentDate = date || getLocalTodayYMD();
     const current = dataRef.current;
-    const targetLoan = current.loans.find((l) => l.id === loanId);
-    if (!targetLoan) {
-      return { success: false, error: 'Target loan not found' };
+    const targetLoan = loanId ? current.loans.find((l) => l.id === loanId) : null;
+    const resolvedMemberId = memberId || targetLoan?.memberId;
+    if (!resolvedMemberId && !targetLoan) {
+      return { success: false, error: 'Member not found for repayment' };
     }
 
-    const resolvedMemberId = memberId || targetLoan.memberId;
     const resolvedMember = current.members.find((m) => m.id === resolvedMemberId);
     const resolvedMemberName =
-      memberName || targetLoan.memberName || resolvedMember?.name || 'Member';
+      memberName || targetLoan?.memberName || resolvedMember?.name || 'Member';
 
-    const canUseApi = api.getToken() && isUUID(loanId) && (stamps || []).length > 0;
+    const canUseApi =
+      api.getToken() && (isUUID(resolvedMemberId) || isUUID(loanId)) && (stamps || []).length > 0;
 
     if (canUseApi) {
       try {
         const res = await api.createRepayment({
-          loanId,
+          ...(isUUID(loanId) ? { loanId } : {}),
           memberId: isUUID(resolvedMemberId) ? resolvedMemberId : undefined,
           date: repaymentDate,
           stamps: stamps.map((st) => ({
@@ -475,19 +476,39 @@ export function DataProvider({ children }) {
       }
     }
 
-    const waterfall = processRepaymentWaterfall(
-      targetLoan,
-      current.repayments,
-      amountPaid,
-      repaymentDate
-    );
+    const mc = resolvedMember?.cycleStats;
+    const waterfall = mc
+      ? (() => {
+          const totalOut = Math.max(0, Number(mc.totalOutstanding ?? 0));
+          const intOut = Math.max(0, Number(mc.interestOutstanding ?? 0));
+          const prinOut = Math.max(0, totalOut - intOut);
+          const interestDeducted = Math.min(amountPaid, intOut);
+          const principalDeducted = Math.min(prinOut, Math.max(0, amountPaid - interestDeducted));
+          const newTotalOut = Math.max(0, totalOut - (interestDeducted + principalDeducted));
+          return {
+            amountPaid,
+            interestDeducted,
+            principalDeducted,
+            newRemainingPrincipal: Math.max(0, prinOut - principalDeducted),
+            willBeFullyPaid: newTotalOut <= 0,
+          };
+        })()
+      : targetLoan
+        ? processRepaymentWaterfall(targetLoan, current.repayments, amountPaid, repaymentDate)
+        : {
+            amountPaid,
+            interestDeducted: 0,
+            principalDeducted: amountPaid,
+            newRemainingPrincipal: 0,
+            willBeFullyPaid: false,
+          };
 
     const repaymentId = 'rep-' + Date.now();
     const ledgerId = 'led-' + Date.now();
 
     const newRepayment = {
       id: repaymentId,
-      loanId,
+      loanId: targetLoan?.id || null,
       memberId: resolvedMemberId,
       memberName: resolvedMemberName,
       amountPaid: waterfall.amountPaid,
@@ -505,7 +526,7 @@ export function DataProvider({ children }) {
       date: repaymentDate,
       memberId: resolvedMemberId,
       memberName: resolvedMemberName,
-      loanId,
+      loanId: targetLoan?.id || null,
       description: `Loan Repayment - ${resolvedMemberName} (Int: ₹${waterfall.interestDeducted}, Prin: ₹${waterfall.principalDeducted})`,
     };
 
@@ -540,17 +561,22 @@ export function DataProvider({ children }) {
                   totalRepaymentsInterest:
                     Number(m.cycleStats.totalRepaymentsInterest ?? 0) + waterfall.interestDeducted,
                   totalRepaid: Number(m.cycleStats.totalRepaid ?? 0) + waterfall.amountPaid,
+                  interestOutstanding: Math.max(
+                    0,
+                    Number(m.cycleStats.interestOutstanding ?? 0) - waterfall.interestDeducted
+                  ),
                   totalOutstanding: Math.max(
                     0,
-                    Number(m.cycleStats.totalOutstanding ?? 0) - waterfall.principalDeducted
+                    Number(m.cycleStats.totalOutstanding ?? 0) - waterfall.amountPaid
                   ),
                 },
               }
             : m
         ),
         loans: prev.loans.map((loan) =>
-          loan.id === loanId
-            ? { ...loan, status: waterfall.willBeFullyPaid ? 'Paid' : 'Active' }
+          (targetLoan && loan.id === targetLoan.id) ||
+          (waterfall.willBeFullyPaid && loan.memberId === resolvedMemberId)
+            ? { ...loan, status: waterfall.willBeFullyPaid ? 'Paid' : loan.status }
             : loan
         ),
         repayments: [newRepayment, ...prev.repayments],

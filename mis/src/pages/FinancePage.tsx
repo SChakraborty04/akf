@@ -218,7 +218,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
     if (activeTab === 'transactions' && !selectedShg) {
       loadShgs();
     }
-  }, [activeTab, selectedState, selectedDistrict, selectedBlock, selectedPanchayat, statusFilter, fromDate, toDate, searchQuery]);
+  }, [activeTab, selectedShg, selectedState, selectedDistrict, selectedBlock, selectedPanchayat, statusFilter, fromDate, toDate, searchQuery]);
 
   // Load Weekly Data when an SHG is selected
   const fetchWeeklyFinance = async (groupId: string) => {
@@ -918,6 +918,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                           <th className="py-3.5 px-4 text-center">Members</th>
                           <th className="py-3.5 px-4">Stamp &amp; Meeting Day</th>
                           <th className="py-3.5 px-4 text-right">Total Savings</th>
+                          <th className="py-3.5 px-4 text-right">Loan Outstanding</th>
+                          <th className="py-3.5 px-4 text-right">Cash in Box</th>
                           <th className="py-3.5 px-4 text-center">Approval Status</th>
                           <th className="py-3.5 px-4 text-right">Action</th>
                         </tr>
@@ -985,8 +987,14 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 <div className="font-bold text-slate-800">₹{shg.stampValue} / Stamp</div>
                                 <div className="text-[11px] text-slate-500">{shg.meetingDay || 'Weekly'}</div>
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                              <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700 whitespace-nowrap">
                                 {formatRupees(shg.totalDeposits ?? 0)}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono font-bold text-purple-700 whitespace-nowrap">
+                                {formatRupees(shg.currentCycle?.totalOutstanding ?? shg.activeLoanAmount ?? 0)}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-700 whitespace-nowrap">
+                                {formatRupees(shg.currentCycle?.currentBalance ?? 0)}
                               </td>
                               <td className="py-3.5 px-4 text-center whitespace-nowrap">
                                 {hasPending ? (

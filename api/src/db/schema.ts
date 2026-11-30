@@ -150,6 +150,7 @@ export const memberCycle = pgTable(
     totalNumberOfLoans: integer('total_number_of_loans').default(0).notNull(),
     totalLoan: integer('total_loan').default(0).notNull(),
     totalOutstanding: integer('total_outstanding').default(0).notNull(),
+    interestOutstanding: integer('interest_outstanding').default(0),
     totalRepaymentsPrincipal: integer('total_repayments_principal').default(0).notNull(),
     totalRepaymentsInterest: integer('total_repayments_interest').default(0).notNull(),
     currentBalance: integer('current_balance').default(0).notNull(),
@@ -413,9 +414,7 @@ export const repayments = pgTable(
     groupId: uuid('group_id')
       .notNull()
       .references(() => groups.id, { onDelete: 'cascade' }),
-    loanId: uuid('loan_id')
-      .notNull()
-      .references(() => loans.id, { onDelete: 'restrict' }),
+    loanId: uuid('loan_id').references(() => loans.id, { onDelete: 'restrict' }),
     memberId: uuid('member_id')
       .notNull()
       .references(() => members.id, { onDelete: 'restrict' }),

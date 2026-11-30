@@ -81,6 +81,8 @@ export interface MemberCycleStats {
   totalNumberOfLoans: number;
   totalLoan: number;
   totalOutstanding: number;
+  interestOutstanding?: number;
+  principalOutstanding?: number;
   totalRepaymentsPrincipal: number;
   totalRepaymentsInterest: number;
   currentBalance: number;

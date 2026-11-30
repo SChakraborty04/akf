@@ -202,6 +202,11 @@ export async function createLoan(tx: Db, ctx: WriteCtx, input: CreateLoanInput) 
   const stamps = input.stamps.map((s) => byCode.get(s.shape)!);
   const principal = stamps.reduce((sum, s) => sum + s.value, 0);
 
+  const cycle = await getCurrentCycle(tx, ctx.groupId);
+  if (!cycle) {
+    throw unprocessable('No active cycle found for this group', 'NO_ACTIVE_CYCLE');
+  }
+
   // Atomic per-group loan number (also serialises concurrent disbursements in a group).
   const [group] = await tx
     .update(groups)
@@ -222,13 +227,12 @@ export async function createLoan(tx: Db, ctx: WriteCtx, input: CreateLoanInput) 
     });
   }
 
-  const cycle = await getCurrentCycle(tx, ctx.groupId);
   const [loan] = await tx
     .insert(loans)
     .values({
       groupId: ctx.groupId,
       memberId: member.id,
-      cycleId: cycle?.id ?? null,
+      cycleId: cycle.id,
       loanNo: group.loanSeq,
       clientId: input.clientId ?? null,
       principalAmount: principal,
@@ -255,7 +259,8 @@ export async function createLoan(tx: Db, ctx: WriteCtx, input: CreateLoanInput) 
     },
   ]);
 
-  await applyCycleDelta(tx, ctx.groupId, loan.cycleId, [
+  // Atomically update both member_cycle (total_loan, total_outstanding) and cycles (cash in box, total_loan, total_outstanding).
+  await applyCycleDelta(tx, ctx.groupId, cycle.id, [
     {
       memberId: member.id,
       numberOfLoans: 1,

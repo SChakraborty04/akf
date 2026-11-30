@@ -638,13 +638,14 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                   <th className="py-4 px-4 text-right">Total Savings</th>
                   <th className="py-4 px-4 text-right">Active Loan</th>
                   <th className="py-4 px-4 text-right">Loan Outstanding</th>
+                  <th className="py-4 px-4 text-right">Cash in Box</th>
                   <th className="py-4 px-6 text-center">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {filteredGroups.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-12 text-center text-slate-400">
+                    <td colSpan={9} className="py-12 text-center text-slate-400">
                       <Filter className="w-8 h-8 mx-auto text-slate-300 mb-2" />
                       <p className="font-semibold text-slate-600">No Self Help Groups match this location criteria</p>
                       <p className="text-xs text-slate-400 mt-1">Try resetting the district or block filter above.</p>
@@ -715,9 +716,11 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
 
                       {/* Active Loan */}
                       <td className="py-4 px-4 text-right">
-                        <div className="font-bold text-purple-700">{formatRupees(g.activeLoanAmount)}</div>
+                        <div className="font-bold text-purple-700">
+                          {formatRupees(g.currentCycle?.totalLoan ?? g.activeLoanAmount ?? 0)}
+                        </div>
                         <div className="text-[10px] text-slate-400 font-normal">
-                          {g.activeLoanCount || 0} loans • Box {formatRupees(g.currentCycle?.currentBalance ?? 0)}
+                          {g.activeLoanCount || 0} loans issued
                         </div>
                       </td>
 
@@ -729,6 +732,14 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                         <div className="text-[10px] text-slate-400 font-normal">
                           {g.currentCycle?.totalNumberOfLoans ?? g.activeLoanCount ?? 0} active loans
                         </div>
+                      </td>
+
+                      {/* Cash in Box */}
+                      <td className="py-4 px-4 text-right">
+                        <div className="font-bold text-emerald-700">
+                          {formatRupees(g.currentCycle?.currentBalance ?? 0)}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-normal">SHG Box Balance</div>
                       </td>
 
                       {/* Actions */}
@@ -1283,8 +1294,15 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                                       Int: {formatRupees(m.cycleStats?.totalRepaymentsInterest ?? 0)}
                                     </div>
                                   </td>
-                                  <td className="py-2 px-3 text-right font-bold text-purple-700 whitespace-nowrap">
-                                    {formatRupees(m.cycleStats?.totalOutstanding ?? 0)}
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    <div className="font-bold text-purple-700">
+                                      {formatRupees(m.cycleStats?.totalOutstanding ?? 0)}
+                                    </div>
+                                    {(m.cycleStats?.interestOutstanding ?? 0) > 0 && (
+                                      <div className="text-[10px] text-rose-600 font-normal">
+                                        Int: {formatRupees(m.cycleStats!.interestOutstanding!)}
+                                      </div>
+                                    )}
                                   </td>
                                 </tr>
                               ))}

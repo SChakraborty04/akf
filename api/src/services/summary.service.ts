@@ -1,13 +1,12 @@
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { cycles, groups, loanShapes, loans, memberCycle, members } from '../db/schema';
+import { cycles, groups, loanShapes, memberCycle, members } from '../db/schema';
 import { getWeekRangeYMD } from '../lib/dates';
 import { notFound } from '../lib/errors';
-import { calculateLoanDetails, repaymentStampValue } from '../lib/interest';
+import { repaymentStampValue } from '../lib/interest';
 import { listDeposits } from './deposits.service';
 import { serializeCycle, serializeShape } from './group.service';
 import { listLedger } from './ledger.service';
-import { paidTotalsByLoan, totalsOf } from './loan-queries';
 import { listLoans } from './loans.service';
 import { serializeMember } from './members.service';
 import { listRepayments } from './repayments.service';
@@ -47,34 +46,26 @@ function buildSummaryFromCycle(
 
 /**
  * Dashboard 4-quadrant summary (PWA: calculateDashboardSummary),
- * sourced directly from the active `cycles` row plus live accrued interest.
+ * sourced directly from the active `cycles` and `member_cycle` rows.
  */
 export async function getDashboardSummary(db: Db, groupId: string, today: string) {
-  const [[cycle], activeLoans] = await Promise.all([
-    db
-      .select()
-      .from(cycles)
-      .where(and(eq(cycles.groupId, groupId), eq(cycles.isCurrent, true)))
-      .limit(1),
-    db
-      .select({
-        id: loans.id,
-        principalAmount: loans.principalAmount,
-        monthlyInterestRate: loans.monthlyInterestRate,
-        date: loans.date,
-      })
-      .from(loans)
-      .where(and(eq(loans.groupId, groupId), eq(loans.status, 'active'))),
-  ]);
+  const [cycle] = await db
+    .select()
+    .from(cycles)
+    .where(and(eq(cycles.groupId, groupId), eq(cycles.isCurrent, true)))
+    .limit(1);
 
-  const totals = await paidTotalsByLoan(db, activeLoans.map((l) => l.id));
-  let interestReceivable = 0;
-  for (const loan of activeLoans) {
-    const d = calculateLoanDetails(loan, totalsOf(totals, loan.id), today);
-    interestReceivable += d.unpaidAccruedInterest;
-  }
+  const [mcAgg] = cycle
+    ? await db
+        .select({
+          interestReceivable: sql<number>`coalesce(sum(coalesce(${memberCycle.interestOutstanding}, 0)), 0)::int`,
+          borrowersCount: sql<number>`count(*) filter (where ${memberCycle.totalOutstanding} > 0)::int`,
+        })
+        .from(memberCycle)
+        .where(eq(memberCycle.cycleId, cycle.id))
+    : [{ interestReceivable: 0, borrowersCount: 0 }];
 
-  return buildSummaryFromCycle(cycle, interestReceivable, activeLoans.length, today);
+  return buildSummaryFromCycle(cycle, mcAgg?.interestReceivable ?? 0, mcAgg?.borrowersCount ?? 0, today);
 }
 
 /**
@@ -117,11 +108,8 @@ export async function getSnapshot(db: Db, groupId: string, today: string) {
   const serializedShapes = shapeRows.map((s) => serializeShape(s, repaymentStampValue(s.value, rate)));
   const serializedMembers = memberRows.map((m) => serializeMember(m, { cycleRow: mcByMember.get(m.id) ?? null }));
 
-  const activeLoans = loanData.items.filter((l) => l.status === 'active');
-  const interestReceivable = activeLoans.reduce(
-    (sum, l) => sum + (l.details?.unpaidAccruedInterest ?? 0),
-    0,
-  );
+  const interestReceivable = mcRows.reduce((sum, r) => sum + Number(r.interestOutstanding ?? 0), 0);
+  const activeBorrowersCount = mcRows.filter((r) => Number(r.totalOutstanding ?? 0) > 0).length;
 
   return {
     serverTime: new Date().toISOString(),
@@ -170,6 +158,11 @@ export async function getSnapshot(db: Db, groupId: string, today: string) {
     loans: loanData.items,
     repayments: repaymentData.items,
     ledger: ledgerData.items,
-    summary: buildSummaryFromCycle(currentCycle ?? undefined, interestReceivable, activeLoans.length, today),
+    summary: buildSummaryFromCycle(
+      currentCycle ?? undefined,
+      interestReceivable,
+      activeBorrowersCount || (currentCycle?.totalNumberOfLoans ?? 0),
+      today,
+    ),
   };
 }

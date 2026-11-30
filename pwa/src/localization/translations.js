@@ -333,7 +333,12 @@ export const translations = {
     shapeTriangle: "Triangle",
     shapeStar: "Star",
     shapeSun: "Sun",
-    shapeDefault: "Shape"
+    shapeDefault: "Shape",
+    totalLoanOutstandingLabel: "Total Outstanding",
+    principalOutstandingLabel: "Principal Outstanding",
+    errOverpaymentExceeded: "Repayment exceeds total outstanding balance ({limit})",
+    overpaymentWarning: "Payment exceeds total due by {excess}",
+    memberCycleLoanLabel: "Cycle Balance"
   },
   hi: {
     // App & Header
@@ -669,6 +674,11 @@ export const translations = {
     shapeTriangle: "त्रिभुज",
     shapeStar: "तारा",
     shapeSun: "सूर्य",
-    shapeDefault: "आकृति"
+    shapeDefault: "आकृति",
+    totalLoanOutstandingLabel: "कुल बकाया ऋण",
+    principalOutstandingLabel: "शेष मूलधन",
+    errOverpaymentExceeded: "अदायगी राशि कुल बकाया ({limit}) से अधिक नहीं हो सकती",
+    overpaymentWarning: "भुगतान कुल बकाया से {excess} अधिक है",
+    memberCycleLoanLabel: "चक्र बकाया"
   }
 };

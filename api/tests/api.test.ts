@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { and, eq } from 'drizzle-orm';
+import { cycles, ledgerEntries, memberCycle, repayments } from '../src/db/schema';
 import { createTestApp } from './helpers';
 
 describe('User API Business Routes', () => {
@@ -137,14 +139,14 @@ describe('User API Business Routes', () => {
     expect(getRes.json.data.monthlyBreakdown[0].monthlyAccrued).toBe(400);
   });
 
-  test('POST /v1/repayments/preview and POST /v1/repayments execute interest-first waterfall', async () => {
-    const { request, token } = await createTestApp();
+  test('POST /v1/repayments/preview and POST /v1/repayments fetch from member_cycle, execute waterfall, and update Cash in Box', async () => {
+    const { db, request, base, token } = await createTestApp();
     const t = await token();
 
     const membersRes = await request('/v1/members', { token: t });
     const m1 = membersRes.json.data[0];
 
-    // Create loan of 10000
+    // Create loan of 10000 -> sets mc.total_loan = 10000, mc.total_outstanding = 10000, cycles.current_balance = -10000
     const loanRes = await request('/v1/loans', {
       method: 'POST',
       token: t,
@@ -154,26 +156,41 @@ describe('User API Business Routes', () => {
         stamps: [{ shape: 'sun' }], // 10000
       },
     });
+    expect(loanRes.status).toBe(201);
     const loanId = loanRes.json.data.id;
 
-    // Preview repayment with two 2% shape stamps (circle repayment value = 20, 2 circles = 40)
-    // Jan 01 -> Feb 01 is 1 month. Unpaid interest = 10000 * 0.02 = 200.
+    const grpInit = await request('/v1/group', { token: t });
+    const cycleId = grpInit.json.data.cycle.id;
+    expect(grpInit.json.data.cycle.totalLoan).toBe(10000);
+    expect(grpInit.json.data.cycle.totalOutstanding).toBe(10000);
+    expect(grpInit.json.data.cycle.currentBalance).toBe(-10000);
+
+    // Simulate DB admin interest calculation: interest_outstanding = 200 added to member_cycle.total_outstanding (10200)
+    await db
+      .update(memberCycle)
+      .set({ interestOutstanding: 200, totalOutstanding: 10200 })
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1.id)));
+
+    // Preview repayment with two 2% shape stamps (circle = 20, 2 circles = 40)
+    // Interest = 200, Principal = 10200 - 200 = 10000 -> 40 goes entirely to interest.
     const previewRes = await request('/v1/repayments/preview', {
       method: 'POST',
       token: t,
       json: {
-        loanId,
+        memberId: m1.id,
         date: '2026-02-01',
         stamps: [{ shape: 'circle' }, { shape: 'circle' }], // 20 + 20 = 40
       },
     });
     expect(previewRes.status).toBe(200);
     expect(previewRes.json.data.amountPaid).toBe(40);
+    expect(previewRes.json.data.details.interestOutstanding).toBe(200);
+    expect(previewRes.json.data.details.principalOutstanding).toBe(10000);
     expect(previewRes.json.data.waterfall.interestDeducted).toBe(40);
     expect(previewRes.json.data.waterfall.principalDeducted).toBe(0);
 
-    // Now execute a repayment with 2x sun (repayment stamp value: 200 each = 400 total)
-    // 200 clears accrued interest, remaining 200 reduces principal to 9800
+    // Execute repayment with 2x sun (repayment stamp value: 200 each = 400 total)
+    // 200 clears interest_outstanding (200 -> 0), remaining 200 reduces principal (10000 -> 9800)
     const repayRes = await request('/v1/repayments', {
       method: 'POST',
       token: t,
@@ -189,12 +206,110 @@ describe('User API Business Routes', () => {
     expect(repayRes.json.data.principalDeducted).toBe(200);
     expect(repayRes.json.data.loanRemainingPrincipal).toBe(9800);
 
+    // Verify member_cycle + cycles Cash in Box updated atomically (both interest 200 and principal 200 add to box = -9600)
+    const [mcAfter] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1.id)));
+    expect(mcAfter.interestOutstanding).toBe(0);
+    expect(mcAfter.totalOutstanding).toBe(9800);
+    expect(mcAfter.totalRepaymentsInterest).toBe(200);
+    expect(mcAfter.totalRepaymentsPrincipal).toBe(200);
+
+    const [cycleAfter] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycleAfter.totalOutstanding).toBe(9800);
+    expect(cycleAfter.totalRepaymentsInterest).toBe(200);
+    expect(cycleAfter.totalRepaymentsPrincipal).toBe(200);
+    expect(cycleAfter.currentBalance).toBe(-9600); // -10000 loan + 400 repayment (int + prin)
+
     // Verify ledger has records for both loan and repayment
     const ledgerRes = await request('/v1/ledger', { token: t });
     expect(ledgerRes.status).toBe(200);
     expect(ledgerRes.json.data.length).toBeGreaterThanOrEqual(2);
     expect(ledgerRes.json.totals.credit).toBe(400); // repayment is credit
     expect(ledgerRes.json.totals.debit).toBe(10000); // loan is debit
+
+    // Repayment for a historical/imported member with NO row in loans table (uses memberId directly)
+    const m2 = membersRes.json.data[1];
+    await db.insert(memberCycle).values({
+      groupId: base.groupId,
+      cycleId,
+      memberId: m2.id,
+      totalDeposit: 1000,
+      totalStamps: 20,
+      totalNumberOfLoans: 1,
+      totalLoan: 2000,
+      totalOutstanding: 2040,
+      interestOutstanding: 40,
+      currentBalance: 1000,
+    });
+    await db
+      .update(cycles)
+      .set({ totalOutstanding: 9800 + 2000, currentBalance: 5000 })
+      .where(eq(cycles.id, cycleId));
+
+    // Attempting overpayment (> 2040) must roll back atomically without inserting any row or altering totals
+    const overpayRes = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m2.id,
+        date: '2026-02-05',
+        stamps: Array.from({ length: 11 }, () => ({ shape: 'sun' })), // 11 * 200 = 2200 > 2040
+      },
+    });
+    expect(overpayRes.status).toBe(422);
+    expect(overpayRes.json.error.code).toBe('OVERPAYMENT');
+    const repsM2Before = await db.select().from(repayments).where(eq(repayments.memberId, m2.id));
+    expect(repsM2Before.length).toBe(0);
+
+    // Valid member-only repayment (1x sun = 200 => 40 interest + 160 principal)
+    const m2RepRes = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m2.id,
+        date: '2026-02-05',
+        stamps: [{ shape: 'sun' }], // 200
+      },
+    });
+    expect(m2RepRes.status).toBe(201);
+    expect(m2RepRes.json.data.loanId).toBeNull();
+    expect(m2RepRes.json.data.interestDeducted).toBe(40);
+    expect(m2RepRes.json.data.principalDeducted).toBe(160);
+    expect(m2RepRes.json.data.loanRemainingPrincipal).toBe(1840);
+
+    const [mcM2After] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m2.id)));
+    expect(mcM2After.interestOutstanding).toBe(0);
+    expect(mcM2After.totalOutstanding).toBe(1840);
+
+    const [cycleFinal] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycleFinal.totalOutstanding).toBe(11800 - 160);
+    expect(cycleFinal.currentBalance).toBe(5200); // 5000 + 200 (both 40 interest + 160 principal)
+
+    // Verify mid-transaction DB failure rolls back everything atomically
+    await expect(
+      db.transaction(async (tx) => {
+        const { createRepayment } = await import('../src/services/repayments.service');
+        await createRepayment(tx as any, { groupId: base.groupId, userId: base.userId, today: '2026-12-31' }, {
+          memberId: m2.id,
+          date: '2026-02-06',
+          stamps: [{ shape: 'circle' }], // 20
+        });
+        throw new Error('SIMULATED_TX_FAILURE');
+      }),
+    ).rejects.toThrow('SIMULATED_TX_FAILURE');
+
+    const [mcM2Unchanged] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m2.id)));
+    expect(mcM2Unchanged.totalOutstanding).toBe(1840);
+    const ledgerM2 = await db.select().from(ledgerEntries).where(eq(ledgerEntries.memberId, m2.id));
+    expect(ledgerM2.length).toBe(1);
   });
 
   test('GET /v1/dashboard and GET /v1/snapshot return summary and full offline dataset', async () => {

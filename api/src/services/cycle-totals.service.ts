@@ -1,6 +1,7 @@
-import { and, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { cycles, loans, memberCycle, members, repayments } from '../db/schema';
+import { notFound } from '../lib/errors';
 
 export type MemberCycleDelta = {
   memberId: string;
@@ -8,7 +9,10 @@ export type MemberCycleDelta = {
   stamps?: number;
   numberOfLoans?: number;
   loan?: number;
+  /** Principal outstanding delta applied to both `cycles.total_outstanding` and `member_cycle.total_outstanding`. */
   outstanding?: number;
+  /** Accrued interest outstanding delta applied to `member_cycle.interest_outstanding` and `member_cycle.total_outstanding` (not `cycles.total_outstanding`). */
+  interestOutstanding?: number;
   repaymentsPrincipal?: number;
   repaymentsInterest?: number;
   /** Change to `member_cycle.current_balance`. */
@@ -24,7 +28,14 @@ export async function resolveTargetCycleId(tx: Db, groupId: string, cycleId?: st
     .from(cycles)
     .where(and(eq(cycles.groupId, groupId), eq(cycles.isCurrent, true)))
     .limit(1);
-  return current?.id ?? null;
+  if (current?.id) return current.id;
+  const [latest] = await tx
+    .select({ id: cycles.id })
+    .from(cycles)
+    .where(eq(cycles.groupId, groupId))
+    .orderBy(desc(cycles.cycleNo))
+    .limit(1);
+  return latest?.id ?? null;
 }
 
 /**
@@ -57,6 +68,7 @@ export async function ensureMemberCycleRows(tx: Db, groupId: string, cycleId?: s
       totalNumberOfLoans: 0,
       totalLoan: 0,
       totalOutstanding: 0,
+      interestOutstanding: 0,
       totalRepaymentsPrincipal: 0,
       totalRepaymentsInterest: 0,
       currentBalance: 0,
@@ -82,7 +94,9 @@ export async function applyCycleDelta(
 ) {
   if (deltas.length === 0) return null;
   const targetCycleId = await resolveTargetCycleId(tx, groupId, cycleId);
-  if (!targetCycleId) return null;
+  if (!targetCycleId) {
+    throw notFound('Cycle');
+  }
 
   // Coalesce multiple entries for the same member
   const byMember = new Map<string, Required<MemberCycleDelta>>();
@@ -101,6 +115,7 @@ export async function applyCycleDelta(
     const nl = d.numberOfLoans ?? 0;
     const ln = d.loan ?? 0;
     const out = d.outstanding ?? 0;
+    const intOut = d.interestOutstanding ?? 0;
     const rp = d.repaymentsPrincipal ?? 0;
     const ri = d.repaymentsInterest ?? 0;
     const mb = d.memberBalance ?? 0;
@@ -122,6 +137,7 @@ export async function applyCycleDelta(
       prev.numberOfLoans += nl;
       prev.loan += ln;
       prev.outstanding += out;
+      prev.interestOutstanding += intOut;
       prev.repaymentsPrincipal += rp;
       prev.repaymentsInterest += ri;
       prev.memberBalance += mb;
@@ -134,6 +150,7 @@ export async function applyCycleDelta(
         numberOfLoans: nl,
         loan: ln,
         outstanding: out,
+        interestOutstanding: intOut,
         repaymentsPrincipal: rp,
         repaymentsInterest: ri,
         memberBalance: mb,
@@ -161,13 +178,14 @@ export async function applyCycleDelta(
         totalStamps: sql`${cycles.totalStamps} + ${sumStamps}`,
         totalNumberOfLoans: sql`${cycles.totalNumberOfLoans} + ${sumNumLoans}`,
         totalLoan: sql`${cycles.totalLoan} + ${sumLoan}`,
-        totalOutstanding: sql`${cycles.totalOutstanding} + ${sumOutstanding}`,
+        totalOutstanding: sql`greatest(0, ${cycles.totalOutstanding} + ${sumOutstanding})`,
         totalRepaymentsPrincipal: sql`${cycles.totalRepaymentsPrincipal} + ${sumRepPrincipal}`,
         totalRepaymentsInterest: sql`${cycles.totalRepaymentsInterest} + ${sumRepInterest}`,
         currentBalance: sql`${cycles.currentBalance} + ${sumCycleBalance}`,
       })
       .where(eq(cycles.id, targetCycleId))
       .returning();
+    if (!row) throw notFound('Cycle');
     updatedCycle = row;
   }
 
@@ -180,6 +198,7 @@ export async function applyCycleDelta(
         m.numberOfLoans !== 0 ||
         m.loan !== 0 ||
         m.outstanding !== 0 ||
+        m.interestOutstanding !== 0 ||
         m.repaymentsPrincipal !== 0 ||
         m.repaymentsInterest !== 0 ||
         m.memberBalance !== 0,
@@ -192,7 +211,8 @@ export async function applyCycleDelta(
       totalStamps: m.stamps,
       totalNumberOfLoans: m.numberOfLoans,
       totalLoan: m.loan,
-      totalOutstanding: m.outstanding,
+      totalOutstanding: m.outstanding + m.interestOutstanding,
+      interestOutstanding: m.interestOutstanding,
       totalRepaymentsPrincipal: m.repaymentsPrincipal,
       totalRepaymentsInterest: m.repaymentsInterest,
       currentBalance: m.memberBalance,
@@ -210,7 +230,8 @@ export async function applyCycleDelta(
           totalStamps: sql`${memberCycle.totalStamps} + excluded.total_stamps`,
           totalNumberOfLoans: sql`${memberCycle.totalNumberOfLoans} + excluded.total_number_of_loans`,
           totalLoan: sql`${memberCycle.totalLoan} + excluded.total_loan`,
-          totalOutstanding: sql`${memberCycle.totalOutstanding} + excluded.total_outstanding`,
+          totalOutstanding: sql`greatest(0, ${memberCycle.totalOutstanding} + excluded.total_outstanding)`,
+          interestOutstanding: sql`greatest(0, coalesce(${memberCycle.interestOutstanding}, 0) + excluded.interest_outstanding)`,
           totalRepaymentsPrincipal: sql`${memberCycle.totalRepaymentsPrincipal} + excluded.total_repayments_principal`,
           totalRepaymentsInterest: sql`${memberCycle.totalRepaymentsInterest} + excluded.total_repayments_interest`,
           currentBalance: sql`${memberCycle.currentBalance} + excluded.current_balance`,
@@ -241,9 +262,11 @@ export async function getLoanRemainingPrincipals(
         principalPaid: sql<number>`coalesce(sum(${repayments.principalDeducted}), 0)::int`,
       })
       .from(repayments)
-      .where(and(inArray(repayments.loanId, activeIds), ne(repayments.approvalStatus, 'rejected')))
+      .where(and(isNotNull(repayments.loanId), inArray(repayments.loanId, activeIds), ne(repayments.approvalStatus, 'rejected')))
       .groupBy(repayments.loanId);
-    for (const r of paidRows) paidByLoan.set(r.loanId, Number(r.principalPaid));
+    for (const r of paidRows) {
+      if (r.loanId) paidByLoan.set(r.loanId, Number(r.principalPaid));
+    }
   }
 
   for (const l of loanRows) {

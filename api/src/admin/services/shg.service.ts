@@ -282,6 +282,8 @@ export async function getAdminGroupDetail(db: Db, groupId: string) {
             totalNumberOfLoans: mc.totalNumberOfLoans,
             totalLoan: mc.totalLoan,
             totalOutstanding: mc.totalOutstanding,
+            interestOutstanding: mc.interestOutstanding ?? 0,
+            principalOutstanding: Math.max(0, mc.totalOutstanding - (mc.interestOutstanding ?? 0)),
             totalRepaymentsPrincipal: mc.totalRepaymentsPrincipal,
             totalRepaymentsInterest: mc.totalRepaymentsInterest,
             currentBalance: mc.currentBalance,

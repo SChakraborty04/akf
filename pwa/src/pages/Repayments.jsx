@@ -198,8 +198,14 @@ export default function Repayments() {
               />
 
               {week.items.map((rep) => {
-                const loan = loans.find((l) => l.id === rep.loanId);
+                const loan = rep.loanId ? loans.find((l) => l.id === rep.loanId) : null;
                 const loanDetails = loan ? calculateLoanDetails(loan, repayments, undefined, language) : null;
+                const remainingPrincipalValue =
+                  rep.loanRemainingPrincipal !== undefined && rep.loanRemainingPrincipal !== null
+                    ? Number(rep.loanRemainingPrincipal)
+                    : loanDetails
+                      ? Number(loanDetails.remainingPrincipal)
+                      : null;
                 const resolvedMemberName = rep.memberName || loan?.memberName || t('defaultMemberLabel');
                 const hasStamps = Array.isArray(rep.stamps) && rep.stamps.length > 0;
 
@@ -220,7 +226,8 @@ export default function Repayments() {
                           </div>
                           <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-slate-400 font-medium mt-0.5">
                             <span className="font-mono text-slate-500">
-                              {t('loanNumberPrefix')}{rep.loanId?.slice(-4) || 'N/A'}
+                              {rep.loanRef ||
+                                (rep.loanId ? `${t('loanNumberPrefix')}${rep.loanId.slice(-4)}` : t('memberCycleLoanLabel'))}
                             </span>
                             <span>•</span>
                             <div className="flex items-center space-x-1">
@@ -279,11 +286,11 @@ export default function Repayments() {
                     </div>
 
                     {/* Remaining Principal Balance Banner */}
-                    {loanDetails && (
+                    {remainingPrincipalValue !== null && (
                       <div className="bg-slate-100 p-2.5 rounded-xl flex items-center justify-between text-xs font-bold">
                         <span className="text-slate-600">{t('remainingPrincipal')}:</span>
                         <span className="text-slate-900 font-black">
-                          {formatCurrency(loanDetails.remainingPrincipal)}
+                          {formatCurrency(remainingPrincipalValue)}
                         </span>
                       </div>
                     )}

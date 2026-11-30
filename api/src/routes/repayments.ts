@@ -15,17 +15,31 @@ import {
 
 const stampRef = z.object({ shape: z.string().trim().min(1).max(40) });
 
-const repaymentBody = z.object({
-  loanId: z.uuid(),
-  memberId: z.uuid().optional(),
-  date: ymdSchema.optional(),
-  clientId: z.uuid().optional(),
-  /** Shape codes, one per stamp; each is worth shape value x group repayment rate (2%). */
-  stamps: z.array(stampRef).min(1).max(100),
-});
+const repaymentBody = z
+  .object({
+    loanId: z.uuid().optional(),
+    memberId: z.uuid().optional(),
+    date: ymdSchema.optional(),
+    clientId: z.uuid().optional(),
+    /** Shape codes, one per stamp; each is worth shape value x group repayment rate (2%). */
+    stamps: z.array(stampRef).min(1).max(100),
+  })
+  .refine((d) => Boolean(d.memberId || d.loanId), {
+    message: 'Either memberId or loanId is required',
+  });
 
 // Preview is allowed with no stamps yet (to show unpaid interest / remaining principal).
-const previewBody = repaymentBody.extend({ stamps: z.array(stampRef).max(100).optional() });
+const previewBody = z
+  .object({
+    loanId: z.uuid().optional(),
+    memberId: z.uuid().optional(),
+    date: ymdSchema.optional(),
+    clientId: z.uuid().optional(),
+    stamps: z.array(stampRef).max(100).optional(),
+  })
+  .refine((d) => Boolean(d.memberId || d.loanId), {
+    message: 'Either memberId or loanId is required',
+  });
 
 export const repaymentRoutes = new Hono<AppEnv>();
 repaymentRoutes.use('*', requireAuth);

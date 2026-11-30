@@ -71,6 +71,13 @@
       "when": 1795453200000,
       "tag": "0009_cycle_loan_and_repayment_splits",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796082000000,
+      "tag": "0010_interest_outstanding_and_nullable_repayment_loan",
+      "breakpoints": true
     }
   ]
 }

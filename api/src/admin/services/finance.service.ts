@@ -8,6 +8,7 @@ import {
   loanShapes,
   loanStamps,
   loans,
+  memberCycle,
   members,
   repayments,
 } from '../../db/schema';
@@ -442,34 +443,18 @@ export async function approveTransaction(tx: Db, adminUserId: string, input: App
     const nowActive = newStatus !== 'rejected';
     if (wasActive !== nowActive) {
       const sign = nowActive ? 1 : -1;
-      if (!row.loanCycleId || row.loanCycleId === rep.cycleId) {
-        await applyCycleDelta(tx, rep.groupId, rep.cycleId, [
-          {
-            memberId: rep.memberId,
-            repaymentsPrincipal: sign * rep.principalDeducted,
-            repaymentsInterest: sign * rep.interestDeducted,
-            outstanding: -sign * rep.principalDeducted,
-            cycleBalance: sign * rep.amountPaid,
-          },
-        ]);
-      } else {
-        await applyCycleDelta(tx, rep.groupId, rep.cycleId, [
-          {
-            memberId: rep.memberId,
-            repaymentsPrincipal: sign * rep.principalDeducted,
-            repaymentsInterest: sign * rep.interestDeducted,
-            cycleBalance: sign * rep.amountPaid,
-          },
-        ]);
-        await applyCycleDelta(tx, rep.groupId, row.loanCycleId, [
-          {
-            memberId: rep.memberId,
-            outstanding: -sign * rep.principalDeducted,
-          },
-        ]);
-      }
+      await applyCycleDelta(tx, rep.groupId, rep.cycleId, [
+        {
+          memberId: rep.memberId,
+          repaymentsPrincipal: sign * rep.principalDeducted,
+          repaymentsInterest: sign * rep.interestDeducted,
+          outstanding: -sign * rep.principalDeducted,
+          interestOutstanding: -sign * rep.interestDeducted,
+          cycleBalance: sign * rep.amountPaid,
+        },
+      ]);
 
-      if (row.loanPrincipal !== null) {
+      if (rep.loanId && row.loanPrincipal !== null) {
         const totals = totalsOf(await paidTotalsByLoan(tx, [rep.loanId]), rep.loanId);
         const remaining = Math.max(0, row.loanPrincipal - totals.principal);
         if (remaining > 0 && row.loanStatus === 'paid') {
@@ -590,12 +575,25 @@ export async function editPendingTransaction(tx: Db, _adminUserId: string, input
     const updates: Record<string, any> = {};
     if (input.date) updates.date = input.date;
     if (input.amountPaid !== undefined) {
-      const nextPaid = Math.max(0, Number(input.amountPaid));
+      const nextPaid = Math.max(1, Number(input.amountPaid));
+      const [mc] = rep.cycleId
+        ? await tx
+            .select({
+              totalOutstanding: memberCycle.totalOutstanding,
+              interestOutstanding: memberCycle.interestOutstanding,
+            })
+            .from(memberCycle)
+            .where(and(eq(memberCycle.cycleId, rep.cycleId), eq(memberCycle.memberId, rep.memberId)))
+            .limit(1)
+            .for('update')
+        : [];
+
+      const availableInterest = rep.interestDeducted + Math.max(0, mc?.interestOutstanding ?? 0);
+      const nextInt = Math.min(availableInterest, nextPaid);
+      const nextPrin = nextPaid - nextInt;
       updates.amountPaid = nextPaid;
-      // Preserve interest deduction up to new total, remainder to principal
-      const nextInt = Math.min(rep.interestDeducted, nextPaid);
       updates.interestDeducted = nextInt;
-      updates.principalDeducted = nextPaid - nextInt;
+      updates.principalDeducted = nextPrin;
     }
 
     const [updated] =
@@ -607,31 +605,16 @@ export async function editPendingTransaction(tx: Db, _adminUserId: string, input
     const dInt = updated.interestDeducted - rep.interestDeducted;
     const dPaid = updated.amountPaid - rep.amountPaid;
     if (dPrin !== 0 || dInt !== 0 || dPaid !== 0) {
-      if (!row.loanCycleId || row.loanCycleId === updated.cycleId) {
-        await applyCycleDelta(tx, updated.groupId, updated.cycleId, [
-          {
-            memberId: updated.memberId,
-            repaymentsPrincipal: dPrin,
-            repaymentsInterest: dInt,
-            outstanding: -dPrin,
-            cycleBalance: dPaid,
-          },
-        ]);
-      } else {
-        await applyCycleDelta(tx, updated.groupId, updated.cycleId, [
-          {
-            memberId: updated.memberId,
-            repaymentsPrincipal: dPrin,
-            repaymentsInterest: dInt,
-            cycleBalance: dPaid,
-          },
-        ]);
-        if (dPrin !== 0) {
-          await applyCycleDelta(tx, updated.groupId, row.loanCycleId, [
-            { memberId: updated.memberId, outstanding: -dPrin },
-          ]);
-        }
-      }
+      await applyCycleDelta(tx, updated.groupId, updated.cycleId, [
+        {
+          memberId: updated.memberId,
+          repaymentsPrincipal: dPrin,
+          repaymentsInterest: dInt,
+          outstanding: -dPrin,
+          interestOutstanding: -dInt,
+          cycleBalance: dPaid,
+        },
+      ]);
     }
 
     return { ok: true, type: 'repayment', repayment: updated };
@@ -802,6 +785,12 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     .where(eq(repayments.groupId, groupId))
     .orderBy(asc(repayments.date), asc(repayments.createdAt));
 
+  // 3b. Query current member_cycle rows so weekly baselines reflect historical cycle totals
+  const mcRows = cycle
+    ? await db.select().from(memberCycle).where(eq(memberCycle.cycleId, cycle.id))
+    : [];
+  const mcByMemberId = new Map(mcRows.map((mc) => [mc.memberId, mc]));
+
   // 4. Group transactions into chronological cycle weeks (Mon–Sun)
   const allDates = [
     ...depositRows.map((d) => d.date),
@@ -837,15 +826,52 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     a.weekInfo.weekStartYMD.localeCompare(b.weekInfo.weekStartYMD),
   );
 
-  // 5. Cumulative state tracking
-  let runningBoxAmount = 0;
-  let runningOutstandingLoan = 0;
+  // 5. Cumulative state tracking anchored to `cycles` and `member_cycle` baselines
+  let txGroupDeposit = 0;
+  let txGroupLoan = 0;
+  let txGroupRepaidTotal = 0;
+  let txGroupRepaidPrincipal = 0;
+  const txDepByMember = new Map<string, number>();
+  const txLoanByMember = new Map<string, number>();
+  const txRepaidByMember = new Map<string, number>();
+
+  for (const d of depositRows) {
+    if (d.approvalStatus === 'rejected') continue;
+    for (const it of itemsByDepositId.get(d.id) ?? []) {
+      if (it.approvalStatus === 'rejected') continue;
+      txGroupDeposit += it.amount;
+      txDepByMember.set(it.memberId, (txDepByMember.get(it.memberId) ?? 0) + it.amount);
+    }
+  }
+  for (const l of loanRows) {
+    if (l.approvalStatus === 'rejected') continue;
+    txGroupLoan += l.principalAmount;
+    txLoanByMember.set(l.memberId, (txLoanByMember.get(l.memberId) ?? 0) + l.principalAmount);
+  }
+  for (const r of repaymentRows) {
+    if (r.approvalStatus === 'rejected') continue;
+    txGroupRepaidTotal += r.amountPaid;
+    txGroupRepaidPrincipal += r.principalDeducted;
+    txRepaidByMember.set(r.memberId, (txRepaidByMember.get(r.memberId) ?? 0) + r.amountPaid);
+  }
+
+  let runningBoxAmount = cycle
+    ? cycle.currentBalance - (txGroupDeposit + txGroupRepaidTotal - txGroupLoan)
+    : 0;
+  let runningOutstandingLoan = cycle
+    ? Math.max(0, cycle.totalOutstanding - (txGroupLoan - txGroupRepaidPrincipal))
+    : 0;
   const memberSavingsBalance = new Map<string, number>();
   const memberLoanBalance = new Map<string, number>();
   const memberHistories: Record<string, any[]> = {};
   groupMembers.forEach((m) => {
-    memberSavingsBalance.set(m.id, 0);
-    memberLoanBalance.set(m.id, 0);
+    const mc = mcByMemberId.get(m.id);
+    const baseSavings = mc ? mc.totalDeposit - (txDepByMember.get(m.id) ?? 0) : 0;
+    const baseLoanOut = mc
+      ? mc.totalOutstanding - ((txLoanByMember.get(m.id) ?? 0) - (txRepaidByMember.get(m.id) ?? 0))
+      : 0;
+    memberSavingsBalance.set(m.id, Math.max(0, baseSavings));
+    memberLoanBalance.set(m.id, Math.max(0, baseLoanOut));
     memberHistories[m.id] = [];
   });
 
@@ -873,6 +899,7 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     const itemByMemberId = new Map<string, { id?: string; memberId: string; stamps: number; amount: number; approvalStatus: string }>();
     for (const dRow of activeDeposits) {
       for (const it of itemsByDepositId.get(dRow.id) ?? []) {
+        if (it.approvalStatus === 'rejected') continue;
         const existing = itemByMemberId.get(it.memberId);
         if (existing) {
           itemByMemberId.set(it.memberId, {
@@ -927,7 +954,7 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
       memberSavingsBalance.set(m.id, newSavings);
 
       const prevLoan = memberLoanBalance.get(m.id) ?? 0;
-      const newLoan = Math.max(0, prevLoan + mLoanDisbursed - mPrincipalRepaid);
+      const newLoan = Math.max(0, prevLoan + mLoanDisbursed - mRepayment);
       memberLoanBalance.set(m.id, newLoan);
 
       // Admin approval is required only on loans and repayments (deposits are auto-approved).
@@ -1169,31 +1196,19 @@ export async function approveMemberWeekly(
     .update(repayments)
     .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
     .where(weekRepCond);
-  for (const { rep, loanCycleId } of oldReps) {
+  for (const { rep } of oldReps) {
     const wasActive = rep.approvalStatus !== 'rejected';
     const nowActive = newStatus !== 'rejected';
     if (wasActive !== nowActive) {
       const sign = nowActive ? 1 : -1;
-      if (!loanCycleId || loanCycleId === rep.cycleId) {
-        pushDelta(rep.cycleId, {
-          memberId: rep.memberId,
-          repaymentsPrincipal: sign * rep.principalDeducted,
-          repaymentsInterest: sign * rep.interestDeducted,
-          outstanding: -sign * rep.principalDeducted,
-          cycleBalance: sign * rep.amountPaid,
-        });
-      } else {
-        pushDelta(rep.cycleId, {
-          memberId: rep.memberId,
-          repaymentsPrincipal: sign * rep.principalDeducted,
-          repaymentsInterest: sign * rep.interestDeducted,
-          cycleBalance: sign * rep.amountPaid,
-        });
-        pushDelta(loanCycleId, {
-          memberId: rep.memberId,
-          outstanding: -sign * rep.principalDeducted,
-        });
-      }
+      pushDelta(rep.cycleId, {
+        memberId: rep.memberId,
+        repaymentsPrincipal: sign * rep.principalDeducted,
+        repaymentsInterest: sign * rep.interestDeducted,
+        outstanding: -sign * rep.principalDeducted,
+        interestOutstanding: -sign * rep.interestDeducted,
+        cycleBalance: sign * rep.amountPaid,
+      });
     }
   }
 
@@ -1300,31 +1315,19 @@ export async function approveWeekAll(
     .update(repayments)
     .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
     .where(weekRepCond);
-  for (const { rep, loanCycleId } of oldReps) {
+  for (const { rep } of oldReps) {
     const wasActive = rep.approvalStatus !== 'rejected';
     const nowActive = newStatus !== 'rejected';
     if (wasActive !== nowActive) {
       const sign = nowActive ? 1 : -1;
-      if (!loanCycleId || loanCycleId === rep.cycleId) {
-        pushDelta(rep.cycleId, {
-          memberId: rep.memberId,
-          repaymentsPrincipal: sign * rep.principalDeducted,
-          repaymentsInterest: sign * rep.interestDeducted,
-          outstanding: -sign * rep.principalDeducted,
-          cycleBalance: sign * rep.amountPaid,
-        });
-      } else {
-        pushDelta(rep.cycleId, {
-          memberId: rep.memberId,
-          repaymentsPrincipal: sign * rep.principalDeducted,
-          repaymentsInterest: sign * rep.interestDeducted,
-          cycleBalance: sign * rep.amountPaid,
-        });
-        pushDelta(loanCycleId, {
-          memberId: rep.memberId,
-          outstanding: -sign * rep.principalDeducted,
-        });
-      }
+      pushDelta(rep.cycleId, {
+        memberId: rep.memberId,
+        repaymentsPrincipal: sign * rep.principalDeducted,
+        repaymentsInterest: sign * rep.interestDeducted,
+        outstanding: -sign * rep.principalDeducted,
+        interestOutstanding: -sign * rep.interestDeducted,
+        cycleBalance: sign * rep.amountPaid,
+      });
     }
   }
 
@@ -1503,47 +1506,46 @@ export async function editMemberWeekly(
       .limit(1);
 
     if (row) {
-      const { rep, loanCycleId } = row;
-      const nextAmount = Number(input.repayment);
+      const { rep } = row;
+      const nextAmount = Math.max(1, Number(input.repayment));
+      const [mc] = rep.cycleId
+        ? await tx
+            .select({ interestOutstanding: memberCycle.interestOutstanding })
+            .from(memberCycle)
+            .where(and(eq(memberCycle.cycleId, rep.cycleId), eq(memberCycle.memberId, rep.memberId)))
+            .limit(1)
+            .for('update')
+        : [];
+
+      const availableInterest = rep.interestDeducted + Math.max(0, mc?.interestOutstanding ?? 0);
+      const nextInt = Math.min(availableInterest, nextAmount);
+      const nextPrin = nextAmount - nextInt;
       const nextStatus = input.autoApprove ? 'approved' : rep.approvalStatus;
       await tx
         .update(repayments)
         .set({
           amountPaid: nextAmount,
-          principalDeducted: nextAmount,
+          interestDeducted: nextInt,
+          principalDeducted: nextPrin,
           approvalStatus: nextStatus,
         })
         .where(eq(repayments.id, rep.id));
 
       const wasActive = rep.approvalStatus !== 'rejected';
       const nowActive = nextStatus !== 'rejected';
-      const dPrin = (nowActive ? nextAmount : 0) - (wasActive ? rep.principalDeducted : 0);
-      const dInt = (nowActive ? rep.interestDeducted : 0) - (wasActive ? rep.interestDeducted : 0);
+      const dPrin = (nowActive ? nextPrin : 0) - (wasActive ? rep.principalDeducted : 0);
+      const dInt = (nowActive ? nextInt : 0) - (wasActive ? rep.interestDeducted : 0);
       const dPaid = (nowActive ? nextAmount : 0) - (wasActive ? rep.amountPaid : 0);
 
       if (dPrin !== 0 || dInt !== 0 || dPaid !== 0) {
-        if (!loanCycleId || loanCycleId === rep.cycleId) {
-          pushDelta(rep.cycleId, {
-            memberId: rep.memberId,
-            repaymentsPrincipal: dPrin,
-            repaymentsInterest: dInt,
-            outstanding: -dPrin,
-            cycleBalance: dPaid,
-          });
-        } else {
-          pushDelta(rep.cycleId, {
-            memberId: rep.memberId,
-            repaymentsPrincipal: dPrin,
-            repaymentsInterest: dInt,
-            cycleBalance: dPaid,
-          });
-          if (dPrin !== 0) {
-            pushDelta(loanCycleId, {
-              memberId: rep.memberId,
-              outstanding: -dPrin,
-            });
-          }
-        }
+        pushDelta(rep.cycleId, {
+          memberId: rep.memberId,
+          repaymentsPrincipal: dPrin,
+          repaymentsInterest: dInt,
+          outstanding: -dPrin,
+          interestOutstanding: -dInt,
+          cycleBalance: dPaid,
+        });
       }
     }
   }
