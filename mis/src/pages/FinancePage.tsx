@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   LedgerEntry,
@@ -109,6 +110,23 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
 
   // Feedback Notification Toast
   const [actionMessage, setActionMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+
+  // Transaction Rejection Confirmation Modal State
+  const [rejectModal, setRejectModal] = useState<{
+    open: boolean;
+    mode: 'member' | 'week';
+    member: WeeklyPaymentMemberDetail | null;
+    selectedLoanIds: string[];
+    selectedRepaymentIds: string[];
+    submitting: boolean;
+  }>({
+    open: false,
+    mode: 'member',
+    member: null,
+    selectedLoanIds: [],
+    selectedRepaymentIds: [],
+    submitting: false,
+  });
 
   // Member Weekly Edit Modal State
   const [editModal, setEditModal] = useState<{
@@ -268,43 +286,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
     if (!selectedShg || !selectedWeek) return;
     try {
       await api.approveMemberWeekly(selectedShg.id, selectedWeek.date, member.memberId, 'approve');
-
-      // Optimistic instant UI update (x++)
-      setWeeklyFinanceData((prev) => {
-        if (!prev) return prev;
-        const newWeeks = prev.weeks.map((w) => {
-          if (w.date !== selectedWeek.date) return w;
-          const updatedMembers = w.members.map((m) =>
-            m.memberId === member.memberId ? { ...m, approvalStatus: 'approved' as const } : m,
-          );
-          const newApprovedCount = updatedMembers.filter((m) => m.approvalStatus === 'approved').length;
-          const isFullyApproved = newApprovedCount === w.totalCount;
-          return {
-            ...w,
-            approvedCount: newApprovedCount,
-            approvalRatio: `${newApprovedCount}/${w.totalCount}`,
-            approvalStatus: isFullyApproved ? ('approved' as const) : ('pending' as const),
-            members: updatedMembers,
-          };
-        });
-        return { ...prev, weeks: newWeeks };
-      });
-
-      // Update selectedWeek in place
-      setSelectedWeek((prev) => {
-        if (!prev) return prev;
-        const updatedMembers = prev.members.map((m) =>
-          m.memberId === member.memberId ? { ...m, approvalStatus: 'approved' as const } : m,
-        );
-        const newApprovedCount = updatedMembers.filter((m) => m.approvalStatus === 'approved').length;
-        return {
-          ...prev,
-          approvedCount: newApprovedCount,
-          approvalRatio: `${newApprovedCount}/${prev.totalCount}`,
-          approvalStatus: newApprovedCount === prev.totalCount ? 'approved' : 'pending',
-          members: updatedMembers,
-        };
-      });
+      await fetchWeeklyFinance(selectedShg.id);
 
       setActionMessage({
         text: `✓ ${member.memberName} verified and approved for ${formatWeekLabel(selectedWeek)}.`,
@@ -322,34 +304,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
     if (!selectedShg || !selectedWeek) return;
     try {
       await api.approveWeekAll(selectedShg.id, selectedWeek.date, 'approve');
-
-      // Optimistic instant UI update
-      setWeeklyFinanceData((prev) => {
-        if (!prev) return prev;
-        const newWeeks = prev.weeks.map((w) => {
-          if (w.date !== selectedWeek.date) return w;
-          const updatedMembers = w.members.map((m) => ({ ...m, approvalStatus: 'approved' as const }));
-          return {
-            ...w,
-            approvedCount: w.totalCount,
-            approvalRatio: `${w.totalCount}/${w.totalCount}`,
-            approvalStatus: 'approved' as const,
-            members: updatedMembers,
-          };
-        });
-        return { ...prev, weeks: newWeeks };
-      });
-
-      setSelectedWeek((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          approvedCount: prev.totalCount,
-          approvalRatio: `${prev.totalCount}/${prev.totalCount}`,
-          approvalStatus: 'approved',
-          members: prev.members.map((m) => ({ ...m, approvalStatus: 'approved' })),
-        };
-      });
+      await fetchWeeklyFinance(selectedShg.id);
 
       setActionMessage({
         text: `✓ All ${selectedWeek.totalCount} member transactions approved for ${formatWeekLabel(selectedWeek)}.`,
@@ -360,6 +315,73 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
       setActionMessage({ text: err.message || 'Weekly approval failed', type: 'error' });
     }
     setTimeout(() => setActionMessage(null), 4000);
+  };
+
+  const handleOpenRejectMember = (member: WeeklyPaymentMemberDetail) => {
+    const activeLoans = (member.loans ?? []).filter((l) => l.approvalStatus !== 'rejected');
+    const activeReps = (member.repayments ?? []).filter((r) => r.approvalStatus !== 'rejected');
+    const pendingLoans = activeLoans.filter((l) => l.approvalStatus === 'pending').map((l) => l.id);
+    const pendingReps = activeReps.filter((r) => r.approvalStatus === 'pending').map((r) => r.id);
+
+    setRejectModal({
+      open: true,
+      mode: 'member',
+      member,
+      selectedLoanIds: pendingLoans.length > 0 || pendingReps.length > 0 ? pendingLoans : activeLoans.map((l) => l.id),
+      selectedRepaymentIds: pendingLoans.length > 0 || pendingReps.length > 0 ? pendingReps : activeReps.map((r) => r.id),
+      submitting: false,
+    });
+  };
+
+  const handleOpenRejectWeek = () => {
+    if (!selectedWeek) return;
+    setRejectModal({
+      open: true,
+      mode: 'week',
+      member: null,
+      selectedLoanIds: [],
+      selectedRepaymentIds: [],
+      submitting: false,
+    });
+  };
+
+  const handleConfirmReject = async () => {
+    if (!selectedShg || !selectedWeek) return;
+    setRejectModal((prev) => ({ ...prev, submitting: true }));
+    try {
+      if (rejectModal.mode === 'week') {
+        await api.approveWeekAll(selectedShg.id, selectedWeek.date, 'reject');
+        setActionMessage({
+          text: `Rejected pending loan & repayment transactions for ${formatWeekLabel(selectedWeek)} and reverted cycle totals.`,
+          type: 'success',
+        });
+      } else if (rejectModal.member) {
+        const hasSpecific =
+          rejectModal.selectedLoanIds.length > 0 || rejectModal.selectedRepaymentIds.length > 0;
+        if (hasSpecific) {
+          for (const repId of rejectModal.selectedRepaymentIds) {
+            await api.approveTransaction('repayment', repId, 'reject');
+          }
+          for (const loanId of rejectModal.selectedLoanIds) {
+            await api.approveTransaction('loan', loanId, 'reject');
+          }
+        } else {
+          await api.approveMemberWeekly(selectedShg.id, selectedWeek.date, rejectModal.member.memberId, 'reject');
+        }
+        setActionMessage({
+          text: `Rejected transaction(s) for ${rejectModal.member.memberName} and reverted cycles & member_cycle balances.`,
+          type: 'success',
+        });
+      }
+
+      setRejectModal((prev) => ({ ...prev, open: false, submitting: false }));
+      await fetchWeeklyFinance(selectedShg.id);
+      if (onRefreshData) onRefreshData();
+    } catch (err: any) {
+      setActionMessage({ text: err.message || 'Rejection failed', type: 'error' });
+      setRejectModal((prev) => ({ ...prev, submitting: false }));
+    }
+    setTimeout(() => setActionMessage(null), 5000);
   };
 
   // Open Edit Modal for a member's weekly figures
@@ -446,8 +468,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
   const displayedWeeks = useMemo(() => {
     if (!weeklyFinanceData) return [];
     return weeklyFinanceData.weeks.filter((w) => {
-      if (statusFilter === 'pending' && w.approvalStatus === 'approved') return false;
-      if (statusFilter === 'approved' && w.approvalStatus === 'pending') return false;
+      if (statusFilter === 'pending' && w.approvalStatus !== 'pending') return false;
+      if (statusFilter === 'approved' && w.approvalStatus !== 'approved') return false;
       if (fromDate && w.date < fromDate) return false;
       if (toDate && w.date > toDate) return false;
       return true;
@@ -458,8 +480,8 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
   const displayedWeekMembers = useMemo(() => {
     if (!selectedWeek) return [];
     return selectedWeek.members.filter((m) => {
-      if (statusFilter === 'pending' && m.approvalStatus === 'approved') return false;
-      if (statusFilter === 'approved' && m.approvalStatus === 'pending') return false;
+      if (statusFilter === 'pending' && m.approvalStatus !== 'pending') return false;
+      if (statusFilter === 'approved' && m.approvalStatus !== 'approved') return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
         const matches = m.memberName.toLowerCase().includes(q) || m.hhNo.toLowerCase().includes(q);
@@ -1271,22 +1293,36 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 {formatRupees(week.boxAmount)}
                               </td>
                               <td className="py-3.5 px-4 text-center">
-                                <span
-                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
-                                    isFullyApproved
-                                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-200'
-                                      : 'bg-amber-100 text-amber-900 border border-amber-300 animate-pulse'
-                                  }`}
-                                >
-                                  {isFullyApproved ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-700" />
-                                  ) : (
-                                    <Clock className="w-3.5 h-3.5 text-amber-700" />
-                                  )}
-                                  <span>
-                                    {week.approvalRatio} {isFullyApproved ? 'Approved' : 'Verified'}
+                                {week.approvalStatus === 'rejected' ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                    <XCircle className="w-3.5 h-3.5 text-rose-700" />
+                                    <span>Rejected</span>
                                   </span>
-                                </span>
+                                ) : (
+                                  <div className="inline-flex flex-col items-center gap-0.5">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
+                                        isFullyApproved
+                                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-200'
+                                          : 'bg-amber-100 text-amber-900 border border-amber-300 animate-pulse'
+                                      }`}
+                                    >
+                                      {isFullyApproved ? (
+                                        <Check className="w-3.5 h-3.5 text-emerald-700" />
+                                      ) : (
+                                        <Clock className="w-3.5 h-3.5 text-amber-700" />
+                                      )}
+                                      <span>
+                                        {week.approvalRatio} {isFullyApproved ? 'Approved' : 'Verified'}
+                                      </span>
+                                    </span>
+                                    {(week.rejectedCount ?? 0) > 0 && (
+                                      <span className="text-[10px] font-bold text-rose-600">
+                                        {week.rejectedCount} Rejected
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3.5 px-4 text-center">
                                 <button
@@ -1362,14 +1398,24 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                       </span>
                     </div>
                     {selectedWeek.approvedCount < selectedWeek.totalCount && (
-                      <button
-                        onClick={handleApproveAllWeek}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs cursor-pointer flex items-center gap-1"
-                        title="Approve all remaining pending member records for this week"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Approve All ({selectedWeek.approvedCount}/{selectedWeek.totalCount})</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={handleApproveAllWeek}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs cursor-pointer flex items-center gap-1"
+                          title="Approve all remaining pending member records for this week"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Approve All ({selectedWeek.approvedCount}/{selectedWeek.totalCount})</span>
+                        </button>
+                        <button
+                          onClick={handleOpenRejectWeek}
+                          className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition shadow-xs cursor-pointer flex items-center gap-1"
+                          title="Reject all pending loans and repayments in this week and revert cycles & member_cycle"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Reject Pending</span>
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -1427,13 +1473,17 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-medium">
                         {displayedWeekMembers.map((m) => {
-                          const isApproved = m.approvalStatus === 'approved';
+                          const isPending = m.approvalStatus === 'pending';
+                          const isRejected = m.approvalStatus === 'rejected';
+                          const hasRejectableTx =
+                            (m.loans ?? []).some((l) => l.approvalStatus !== 'rejected') ||
+                            (m.repayments ?? []).some((r) => r.approvalStatus !== 'rejected');
 
                           return (
                             <tr
                               key={m.memberId}
                               className={`hover:bg-slate-50/80 transition-colors ${
-                                !isApproved ? 'bg-amber-50/30' : ''
+                                isPending ? 'bg-amber-50/30' : isRejected ? 'bg-rose-50/30' : ''
                               }`}
                             >
                               <td className="py-3.5 px-4 font-mono font-bold text-slate-500 whitespace-nowrap">
@@ -1467,10 +1517,20 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 {m.noOfStamps}
                               </td>
                               <td className="py-3.5 px-4 text-right font-mono font-semibold text-rose-700">
-                                {formatRupees(m.loanDisbursed)}
+                                <div>{formatRupees(m.loanDisbursed)}</div>
+                                {(m.rejectedLoanAmount ?? 0) > 0 && (
+                                  <span className="block text-[10px] font-bold text-rose-500">
+                                    Rejected: {formatRupees(m.rejectedLoanAmount)}
+                                  </span>
+                                )}
                               </td>
                               <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
-                                {formatRupees(m.repayment)}
+                                <div>{formatRupees(m.repayment)}</div>
+                                {(m.rejectedRepaymentAmount ?? 0) > 0 && (
+                                  <span className="block text-[10px] font-bold text-rose-500">
+                                    Rejected: {formatRupees(m.rejectedRepaymentAmount)}
+                                  </span>
+                                )}
                               </td>
                               <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
                                 {formatRupees(m.outstandingAmount)}
@@ -1479,10 +1539,15 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 {formatRupees(m.balanceAmount)}
                               </td>
                               <td className="py-3.5 px-4 text-center">
-                                {isApproved ? (
+                                {m.approvalStatus === 'approved' ? (
                                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                     <Check className="w-3 h-3" />
                                     <span>Approved</span>
+                                  </span>
+                                ) : isRejected ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                    <XCircle className="w-3 h-3" />
+                                    <span>Rejected</span>
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 animate-pulse">
@@ -1494,7 +1559,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               <td className="py-3.5 px-4">
                                 <div className="flex items-center justify-center gap-1.5">
                                   {/* Approve Button (increments x++) */}
-                                  {!isApproved && (
+                                  {isPending && (
                                     <button
                                       onClick={() => handleApproveMember(m)}
                                       className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition cursor-pointer flex items-center gap-1 shadow-xs"
@@ -1502,6 +1567,18 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                     >
                                       <Check className="w-3 h-3" />
                                       <span>Approve</span>
+                                    </button>
+                                  )}
+
+                                  {/* Reject Button (reverts changes in cycles & member_cycle) */}
+                                  {(isPending || hasRejectableTx) && (
+                                    <button
+                                      onClick={() => handleOpenRejectMember(m)}
+                                      className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] transition cursor-pointer flex items-center gap-1 shadow-xs"
+                                      title="Reject loan/repayment and revert changes in cycles & member_cycle"
+                                    >
+                                      <XCircle className="w-3 h-3" />
+                                      <span>Reject</span>
                                     </button>
                                   )}
 
@@ -1638,10 +1715,20 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               {h.noOfStamps}
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono font-semibold text-rose-700">
-                              {formatRupees(h.loanDisbursed)}
+                              <div>{formatRupees(h.loanDisbursed)}</div>
+                              {(h.rejectedLoanAmount ?? 0) > 0 && (
+                                <span className="block text-[10px] font-bold text-rose-500">
+                                  Rejected: {formatRupees(h.rejectedLoanAmount)}
+                                </span>
+                              )}
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
-                              {formatRupees(h.repayment)}
+                              <div>{formatRupees(h.repayment)}</div>
+                              {(h.rejectedRepaymentAmount ?? 0) > 0 && (
+                                <span className="block text-[10px] font-bold text-rose-500">
+                                  Rejected: {formatRupees(h.rejectedRepaymentAmount)}
+                                </span>
+                              )}
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
                               {formatRupees(h.outstandingAmount)}
@@ -1654,6 +1741,11 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                   <Check className="w-3 h-3" />
                                   <span>Approved</span>
+                                </span>
+                              ) : h.approvalStatus === 'rejected' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                  <XCircle className="w-3 h-3" />
+                                  <span>Rejected</span>
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
@@ -2011,6 +2103,160 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
               >
                 <Save className="w-4 h-4" />
                 <span>{editModal.saving ? 'Saving...' : 'Save & Update'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TRANSACTION REJECTION CONFIRMATION MODAL */}
+      {rejectModal.open && selectedShg && selectedWeek && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 animate-fadeIn">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-100 text-rose-700">
+                  <XCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">
+                    {rejectModal.mode === 'week'
+                      ? `Reject Pending Transactions (${formatWeekLabel(selectedWeek)})`
+                      : `Reject Transaction — ${rejectModal.member?.memberName}`}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Reverts changes in <span className="font-mono font-semibold">cycles</span> and{' '}
+                    <span className="font-mono font-semibold">member_cycle</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRejectModal((prev) => ({ ...prev, open: false }))}
+                className="p-1 rounded-xl hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 leading-relaxed">
+                {rejectModal.mode === 'week' ? (
+                  <span>
+                    All pending loans and repayments for <strong>{formatWeekLabel(selectedWeek)}</strong> will be marked{' '}
+                    <strong>Rejected</strong>, automatically reverting Box Cash, Loan Outstanding, and Interest
+                    Outstanding. Approved weekly savings deposits will stay intact.
+                  </span>
+                ) : (
+                  <span>
+                    Selected transaction(s) will be marked <strong>Rejected</strong> and their changes in Box Cash,
+                    Total Loan, Loan Outstanding, and Interest Outstanding will be reverted cleanly. Approved weekly
+                    savings deposits are preserved.
+                  </span>
+                )}
+              </div>
+
+              {rejectModal.mode === 'member' && rejectModal.member && (
+                <div className="space-y-2 max-h-60 overflow-y-auto">
+                  {(rejectModal.member.loans ?? [])
+                    .filter((l) => l.approvalStatus !== 'rejected')
+                    .map((ln) => {
+                      const checked = rejectModal.selectedLoanIds.includes(ln.id);
+                      return (
+                        <label
+                          key={ln.id}
+                          className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setRejectModal((prev) => ({
+                                  ...prev,
+                                  selectedLoanIds: e.target.checked
+                                    ? [...prev.selectedLoanIds, ln.id]
+                                    : prev.selectedLoanIds.filter((id) => id !== ln.id),
+                                }));
+                              }}
+                              className="w-4 h-4 rounded text-rose-600 cursor-pointer"
+                            />
+                            <div>
+                              <div className="font-bold text-slate-900">
+                                Loan Disbursed {ln.loanNo ? `(L-${String(ln.loanNo).padStart(4, '0')})` : ''}
+                              </div>
+                              <div className="text-[11px] text-slate-500 capitalize">Status: {ln.approvalStatus}</div>
+                            </div>
+                          </div>
+                          <span className="font-mono font-bold text-rose-700">{formatRupees(ln.principalAmount)}</span>
+                        </label>
+                      );
+                    })}
+
+                  {(rejectModal.member.repayments ?? [])
+                    .filter((r) => r.approvalStatus !== 'rejected')
+                    .map((rep) => {
+                      const checked = rejectModal.selectedRepaymentIds.includes(rep.id);
+                      return (
+                        <label
+                          key={rep.id}
+                          className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setRejectModal((prev) => ({
+                                  ...prev,
+                                  selectedRepaymentIds: e.target.checked
+                                    ? [...prev.selectedRepaymentIds, rep.id]
+                                    : prev.selectedRepaymentIds.filter((id) => id !== rep.id),
+                                }));
+                              }}
+                              className="w-4 h-4 rounded text-rose-600 cursor-pointer"
+                            />
+                            <div>
+                              <div className="font-bold text-slate-900">Loan Repayment</div>
+                              <div className="text-[11px] text-slate-500 capitalize">
+                                Prin: {formatRupees(rep.principalDeducted)} • Int:{' '}
+                                {formatRupees(rep.interestDeducted)} • {rep.approvalStatus}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="font-mono font-bold text-blue-700">{formatRupees(rep.amountPaid)}</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setRejectModal((prev) => ({ ...prev, open: false }))}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 font-bold hover:bg-slate-200 transition cursor-pointer text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  rejectModal.submitting ||
+                  (rejectModal.mode === 'member' &&
+                    Boolean(
+                      ((rejectModal.member?.loans ?? []).some((l) => l.approvalStatus !== 'rejected') ||
+                        (rejectModal.member?.repayments ?? []).some((r) => r.approvalStatus !== 'rejected')) &&
+                        rejectModal.selectedLoanIds.length === 0 &&
+                        rejectModal.selectedRepaymentIds.length === 0,
+                    ))
+                }
+                onClick={handleConfirmReject}
+                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer text-xs disabled:opacity-50"
+              >
+                <XCircle className="w-4 h-4" />
+                <span>{rejectModal.submitting ? 'Rejecting...' : 'Confirm Reject & Revert'}</span>
               </button>
             </div>
           </div>

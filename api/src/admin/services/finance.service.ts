@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../../db/client';
 import {
   depositItems,
@@ -346,6 +346,223 @@ export async function listAdminTransactions(db: Db, filters: TransactionFilters 
 /**
  * Approves or rejects a deposit or loan.
  */
+type RepaymentSettlementTarget = {
+  loanId: string | null;
+  cycleId: string | null;
+  memberId: string;
+  date: string;
+  nowActive: boolean;
+};
+
+/**
+ * Reopens `'paid'` loans to `'active'` when a repayment is rejected, or closes
+ * settled loans when a previously rejected repayment is re-approved.
+ */
+async function settleLoanStatusAfterRepayments(
+  tx: Db,
+  groupId: string,
+  targets: RepaymentSettlementTarget[],
+) {
+  const checkedLoanIds = new Set<string>();
+  const mcTargets = new Map<string, RepaymentSettlementTarget>();
+
+  for (const t of targets) {
+    if (t.loanId) {
+      if (checkedLoanIds.has(t.loanId)) continue;
+      checkedLoanIds.add(t.loanId);
+      const [ln] = await tx
+        .select({
+          id: loans.id,
+          principalAmount: loans.principalAmount,
+          status: loans.status,
+          approvalStatus: loans.approvalStatus,
+        })
+        .from(loans)
+        .where(eq(loans.id, t.loanId))
+        .limit(1);
+      if (!ln) continue;
+
+      const totals = totalsOf(await paidTotalsByLoan(tx, [ln.id]), ln.id);
+      const remaining = Math.max(0, ln.principalAmount - totals.principal);
+      if (remaining > 0 && ln.status === 'paid') {
+        await tx.update(loans).set({ status: 'active', closedOn: null }).where(eq(loans.id, ln.id));
+      } else if (remaining <= 0 && ln.status !== 'paid' && ln.approvalStatus !== 'rejected') {
+        await tx.update(loans).set({ status: 'paid', closedOn: t.date }).where(eq(loans.id, ln.id));
+      }
+    } else if (t.cycleId) {
+      mcTargets.set(`${t.cycleId}:${t.memberId}`, t);
+    }
+  }
+
+  for (const t of mcTargets.values()) {
+    if (!t.cycleId) continue;
+    const [mc] = await tx
+      .select({
+        totalOutstanding: memberCycle.totalOutstanding,
+        interestOutstanding: memberCycle.interestOutstanding,
+      })
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, t.cycleId), eq(memberCycle.memberId, t.memberId)))
+      .limit(1);
+
+    const principalRemaining = Math.max(0, Number(mc?.totalOutstanding ?? 0) - Number(mc?.interestOutstanding ?? 0));
+    if (!t.nowActive && principalRemaining > 0) {
+      await tx
+        .update(loans)
+        .set({ status: 'active', closedOn: null })
+        .where(
+          and(
+            eq(loans.groupId, groupId),
+            eq(loans.memberId, t.memberId),
+            eq(loans.cycleId, t.cycleId),
+            eq(loans.status, 'paid'),
+            eq(loans.closedOn, t.date),
+            ne(loans.approvalStatus, 'rejected'),
+          ),
+        );
+    } else if (t.nowActive && Number(mc?.totalOutstanding ?? 0) <= 0) {
+      await tx
+        .update(loans)
+        .set({ status: 'paid', closedOn: t.date })
+        .where(
+          and(
+            eq(loans.groupId, groupId),
+            eq(loans.memberId, t.memberId),
+            eq(loans.cycleId, t.cycleId),
+            eq(loans.status, 'active'),
+            ne(loans.approvalStatus, 'rejected'),
+          ),
+        );
+    }
+  }
+}
+
+async function applyRepaymentApprovalBatch(
+  tx: Db,
+  groupId: string,
+  adminUserId: string,
+  oldReps: (typeof repayments.$inferSelect)[],
+  newStatus: 'approved' | 'rejected',
+  now: Date,
+) {
+  if (oldReps.length === 0) return;
+  const repIds = oldReps.map((r) => r.id);
+  await tx
+    .update(repayments)
+    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
+    .where(inArray(repayments.id, repIds));
+
+  const deltasByCycle = new Map<string | null, MemberCycleDelta[]>();
+  const settlementTargets: RepaymentSettlementTarget[] = [];
+  const nowActive = newStatus !== 'rejected';
+
+  for (const rep of oldReps) {
+    const wasActive = rep.approvalStatus !== 'rejected';
+    if (wasActive === nowActive) continue;
+    const sign = nowActive ? 1 : -1;
+    const arr = deltasByCycle.get(rep.cycleId) ?? [];
+    arr.push({
+      memberId: rep.memberId,
+      repaymentsPrincipal: sign * rep.principalDeducted,
+      repaymentsInterest: sign * rep.interestDeducted,
+      outstanding: -sign * rep.principalDeducted,
+      interestOutstanding: -sign * rep.interestDeducted,
+      cycleBalance: sign * rep.amountPaid,
+    });
+    deltasByCycle.set(rep.cycleId, arr);
+    settlementTargets.push({
+      loanId: rep.loanId,
+      cycleId: rep.cycleId,
+      memberId: rep.memberId,
+      date: rep.date,
+      nowActive,
+    });
+  }
+
+  for (const [cid, list] of deltasByCycle.entries()) {
+    await applyCycleDelta(tx, groupId, cid, list);
+  }
+  await settleLoanStatusAfterRepayments(tx, groupId, settlementTargets);
+}
+
+async function applyLoanApprovalBatch(
+  tx: Db,
+  groupId: string,
+  adminUserId: string,
+  oldLoans: (typeof loans.$inferSelect)[],
+  newStatus: 'approved' | 'rejected',
+  now: Date,
+) {
+  if (oldLoans.length === 0) return;
+  const loanIds = oldLoans.map((l) => l.id);
+
+  // Cascade-reject non-rejected repayments linked to these loans first so
+  // `getLoanRemainingPrincipals` computes the exact principal without double-counting.
+  if (newStatus === 'rejected') {
+    const linkedReps = await tx
+      .select()
+      .from(repayments)
+      .where(and(inArray(repayments.loanId, loanIds), ne(repayments.approvalStatus, 'rejected')));
+    if (linkedReps.length > 0) {
+      await applyRepaymentApprovalBatch(tx, groupId, adminUserId, linkedReps, 'rejected', now);
+      oldLoans = await tx.select().from(loans).where(inArray(loans.id, loanIds));
+    }
+  }
+
+  await tx
+    .update(loans)
+    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
+    .where(inArray(loans.id, loanIds));
+
+  const nowActive = newStatus !== 'rejected';
+  const changedLoans = oldLoans.filter((ln) => (ln.approvalStatus !== 'rejected') !== nowActive);
+  if (changedLoans.length === 0) return;
+
+  const sign = nowActive ? 1 : -1;
+  const outMap = await getLoanRemainingPrincipals(tx, changedLoans);
+  const deltasByCycle = new Map<string | null, MemberCycleDelta[]>();
+
+  for (const ln of changedLoans) {
+    const rem = outMap.get(ln.id) ?? 0;
+    const arr = deltasByCycle.get(ln.cycleId) ?? [];
+    arr.push({
+      memberId: ln.memberId,
+      numberOfLoans: sign,
+      loan: sign * ln.principalAmount,
+      outstanding: sign * rem,
+      cycleBalance: -sign * ln.principalAmount,
+    });
+    deltasByCycle.set(ln.cycleId, arr);
+  }
+
+  for (const [cid, list] of deltasByCycle.entries()) {
+    await applyCycleDelta(tx, groupId, cid, list);
+  }
+}
+
+async function applyScopedLoansAndRepaymentsApproval(
+  tx: Db,
+  groupId: string,
+  adminUserId: string,
+  weekLoanCond: SQL,
+  weekRepCond: SQL,
+  newStatus: 'approved' | 'rejected',
+  now: Date,
+) {
+  if (newStatus === 'rejected') {
+    const oldReps = await tx.select().from(repayments).where(weekRepCond);
+    await applyRepaymentApprovalBatch(tx, groupId, adminUserId, oldReps, 'rejected', now);
+    // Query loans AFTER repayment rejection so any reopened 'paid' loans carry fresh 'active' status.
+    const oldLoans = await tx.select().from(loans).where(weekLoanCond);
+    await applyLoanApprovalBatch(tx, groupId, adminUserId, oldLoans, 'rejected', now);
+  } else {
+    const oldLoans = await tx.select().from(loans).where(weekLoanCond);
+    await applyLoanApprovalBatch(tx, groupId, adminUserId, oldLoans, 'approved', now);
+    const oldReps = await tx.select().from(repayments).where(weekRepCond);
+    await applyRepaymentApprovalBatch(tx, groupId, adminUserId, oldReps, 'approved', now);
+  }
+}
+
 export async function approveTransaction(tx: Db, adminUserId: string, input: ApproveInput) {
   const newStatus = input.action === 'approve' ? ('approved' as const) : ('rejected' as const);
   const now = new Date();
@@ -386,86 +603,14 @@ export async function approveTransaction(tx: Db, adminUserId: string, input: App
     const [oldLn] = await tx.select().from(loans).where(eq(loans.id, input.id)).limit(1);
     if (!oldLn) throw notFound('Loan');
 
-    const [ln] = await tx
-      .update(loans)
-      .set({
-        approvalStatus: newStatus,
-        approvedBy: adminUserId,
-        approvedAt: now,
-      })
-      .where(eq(loans.id, input.id))
-      .returning();
-
-    const wasActive = oldLn.approvalStatus !== 'rejected';
-    const nowActive = newStatus !== 'rejected';
-    if (wasActive !== nowActive) {
-      const sign = nowActive ? 1 : -1;
-      const outMap = await getLoanRemainingPrincipals(tx, [ln]);
-      const rem = outMap.get(ln.id) ?? 0;
-      await applyCycleDelta(tx, ln.groupId, ln.cycleId, [
-        {
-          memberId: ln.memberId,
-          numberOfLoans: sign,
-          loan: sign * ln.principalAmount,
-          outstanding: sign * rem,
-          cycleBalance: -sign * ln.principalAmount,
-        },
-      ]);
-    }
-
-    return { ok: true, type: 'loan', id: ln.id, status: ln.approvalStatus };
+    await applyLoanApprovalBatch(tx, oldLn.groupId, adminUserId, [oldLn], newStatus, now);
+    return { ok: true, type: 'loan', id: oldLn.id, status: newStatus };
   } else if (input.type === 'repayment') {
-    const [row] = await tx
-      .select({
-        rep: repayments,
-        loanCycleId: loans.cycleId,
-        loanPrincipal: loans.principalAmount,
-        loanStatus: loans.status,
-      })
-      .from(repayments)
-      .leftJoin(loans, eq(loans.id, repayments.loanId))
-      .where(eq(repayments.id, input.id))
-      .limit(1);
-    if (!row) throw notFound('Repayment');
-    const oldRep = row.rep;
+    const [oldRep] = await tx.select().from(repayments).where(eq(repayments.id, input.id)).limit(1);
+    if (!oldRep) throw notFound('Repayment');
 
-    const [rep] = await tx
-      .update(repayments)
-      .set({
-        approvalStatus: newStatus,
-        approvedBy: adminUserId,
-        approvedAt: now,
-      })
-      .where(eq(repayments.id, input.id))
-      .returning();
-
-    const wasActive = oldRep.approvalStatus !== 'rejected';
-    const nowActive = newStatus !== 'rejected';
-    if (wasActive !== nowActive) {
-      const sign = nowActive ? 1 : -1;
-      await applyCycleDelta(tx, rep.groupId, rep.cycleId, [
-        {
-          memberId: rep.memberId,
-          repaymentsPrincipal: sign * rep.principalDeducted,
-          repaymentsInterest: sign * rep.interestDeducted,
-          outstanding: -sign * rep.principalDeducted,
-          interestOutstanding: -sign * rep.interestDeducted,
-          cycleBalance: sign * rep.amountPaid,
-        },
-      ]);
-
-      if (rep.loanId && row.loanPrincipal !== null) {
-        const totals = totalsOf(await paidTotalsByLoan(tx, [rep.loanId]), rep.loanId);
-        const remaining = Math.max(0, row.loanPrincipal - totals.principal);
-        if (remaining > 0 && row.loanStatus === 'paid') {
-          await tx.update(loans).set({ status: 'active', closedOn: null }).where(eq(loans.id, rep.loanId));
-        } else if (remaining <= 0 && row.loanStatus !== 'paid') {
-          await tx.update(loans).set({ status: 'paid', closedOn: rep.date }).where(eq(loans.id, rep.loanId));
-        }
-      }
-    }
-
-    return { ok: true, type: 'repayment', id: rep.id, status: rep.approvalStatus };
+    await applyRepaymentApprovalBatch(tx, oldRep.groupId, adminUserId, [oldRep], newStatus, now);
+    return { ok: true, type: 'repayment', id: oldRep.id, status: newStatus };
   }
 
   throw unprocessable('Invalid transaction type', 'INVALID_TRANSACTION_TYPE');
@@ -630,13 +775,17 @@ export async function getAdminLedger(
   db: Db,
   filters: { groupId?: string; fromDate?: string; toDate?: string; type?: 'deposit' | 'loan' | 'repayment' },
 ) {
-  const conds: (SQL | undefined)[] = [];
+  const conds: (SQL | undefined)[] = [
+    or(isNull(ledgerEntries.depositId), ne(deposits.approvalStatus, 'rejected')),
+    or(isNull(ledgerEntries.loanId), ne(loans.approvalStatus, 'rejected')),
+    or(isNull(ledgerEntries.repaymentId), ne(repayments.approvalStatus, 'rejected')),
+  ];
   if (filters.groupId) conds.push(eq(ledgerEntries.groupId, filters.groupId));
   if (filters.fromDate) conds.push(gte(ledgerEntries.date, filters.fromDate));
   if (filters.toDate) conds.push(lte(ledgerEntries.date, filters.toDate));
   if (filters.type) conds.push(eq(ledgerEntries.type, filters.type));
 
-  const whereClause = conds.length > 0 ? and(...conds) : undefined;
+  const whereClause = and(...conds);
 
   const rows = await db
     .select({
@@ -656,6 +805,9 @@ export async function getAdminLedger(
     .from(ledgerEntries)
     .innerJoin(groups, eq(groups.id, ledgerEntries.groupId))
     .leftJoin(members, eq(members.id, ledgerEntries.memberId))
+    .leftJoin(deposits, eq(deposits.id, ledgerEntries.depositId))
+    .leftJoin(loans, eq(loans.id, ledgerEntries.loanId))
+    .leftJoin(repayments, eq(repayments.id, ledgerEntries.repaymentId))
     .where(whereClause)
     .orderBy(desc(ledgerEntries.date), desc(ledgerEntries.createdAt));
 
@@ -792,11 +944,19 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
   const mcByMemberId = new Map(mcRows.map((mc) => [mc.memberId, mc]));
 
   // 4. Group transactions into chronological cycle weeks (Mon–Sun)
-  const allDates = [
-    ...depositRows.map((d) => d.date),
-    ...loanRows.map((l) => l.date),
-    ...repaymentRows.map((r) => r.date),
+  const nonRejectedDates = [
+    ...depositRows.filter((d) => d.approvalStatus !== 'rejected').map((d) => d.date),
+    ...loanRows.filter((l) => l.approvalStatus !== 'rejected').map((l) => l.date),
+    ...repaymentRows.filter((r) => r.approvalStatus !== 'rejected').map((r) => r.date),
   ].sort();
+  const allDates =
+    nonRejectedDates.length > 0
+      ? nonRejectedDates
+      : [
+          ...depositRows.map((d) => d.date),
+          ...loanRows.map((l) => l.date),
+          ...repaymentRows.map((r) => r.date),
+        ].sort();
 
   const weekBucketMap = new Map<
     string,
@@ -914,19 +1074,21 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     }
 
     const loansByMember = new Map<string, typeof loanRows>();
+    const rejectedLoansByMember = new Map<string, typeof loanRows>();
     for (const l of bucket.loans) {
-      if (l.approvalStatus === 'rejected') continue;
-      const list = loansByMember.get(l.memberId) ?? [];
+      const target = l.approvalStatus === 'rejected' ? rejectedLoansByMember : loansByMember;
+      const list = target.get(l.memberId) ?? [];
       list.push(l);
-      loansByMember.set(l.memberId, list);
+      target.set(l.memberId, list);
     }
 
     const repaymentsByMember = new Map<string, typeof repaymentRows>();
+    const rejectedRepaymentsByMember = new Map<string, typeof repaymentRows>();
     for (const r of bucket.repayments) {
-      if (r.approvalStatus === 'rejected') continue;
-      const list = repaymentsByMember.get(r.memberId) ?? [];
+      const target = r.approvalStatus === 'rejected' ? rejectedRepaymentsByMember : repaymentsByMember;
+      const list = target.get(r.memberId) ?? [];
       list.push(r);
-      repaymentsByMember.set(r.memberId, list);
+      target.set(r.memberId, list);
     }
 
     let weekTotalDeposit = 0;
@@ -935,6 +1097,7 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     let weekRepayment = 0;
     let weekPrincipalRepaid = 0;
     let weekApprovedMembers = 0;
+    let weekRejectedMembers = 0;
 
     const memberDetails = groupMembers.map((m) => {
       const it = itemByMemberId.get(m.id);
@@ -942,11 +1105,15 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
       const memberDeposit = it ? it.amount : memberStamps * group.stampValue;
 
       const mLoans = loansByMember.get(m.id) ?? [];
+      const mRejectedLoans = rejectedLoansByMember.get(m.id) ?? [];
       const mLoanDisbursed = mLoans.reduce((sum, l) => sum + l.principalAmount, 0);
+      const mRejectedLoanAmount = mRejectedLoans.reduce((sum, l) => sum + l.principalAmount, 0);
 
       const mRepayments = repaymentsByMember.get(m.id) ?? [];
+      const mRejectedRepayments = rejectedRepaymentsByMember.get(m.id) ?? [];
       const mRepayment = mRepayments.reduce((sum, r) => sum + r.amountPaid, 0);
       const mPrincipalRepaid = mRepayments.reduce((sum, r) => sum + r.principalDeducted, 0);
+      const mRejectedRepaymentAmount = mRejectedRepayments.reduce((sum, r) => sum + r.amountPaid, 0);
 
       // Running cumulative per member
       const prevSavings = memberSavingsBalance.get(m.id) ?? 0;
@@ -958,13 +1125,26 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
       memberLoanBalance.set(m.id, newLoan);
 
       // Admin approval is required only on loans and repayments (deposits are auto-approved).
-      let isMemberApproved = true;
-      if (dep && dep.approvalStatus === 'rejected') isMemberApproved = false;
-      if (mLoans.some((l) => l.approvalStatus === 'pending')) isMemberApproved = false;
-      if (mRepayments.some((r) => r.approvalStatus === 'pending')) isMemberApproved = false;
+      const hasPendingDep = Boolean(
+        (it && it.approvalStatus === 'pending') || (!it && dep && dep.approvalStatus === 'pending'),
+      );
+      const hasPending =
+        hasPendingDep ||
+        mLoans.some((l) => l.approvalStatus === 'pending') ||
+        mRepayments.some((r) => r.approvalStatus === 'pending');
+      const hasAnyActiveActivity = memberDeposit > 0 || mLoanDisbursed > 0 || mRepayment > 0;
+      const hasRejectedItems = mRejectedLoans.length > 0 || mRejectedRepayments.length > 0;
+      const memberStatus: 'approved' | 'pending' | 'rejected' = hasPending
+        ? 'pending'
+        : !hasAnyActiveActivity && hasRejectedItems
+          ? 'rejected'
+          : 'approved';
 
-      if (isMemberApproved) {
+      if (memberStatus !== 'pending') {
         weekApprovedMembers += 1;
+      }
+      if (hasRejectedItems) {
+        weekRejectedMembers += 1;
       }
 
       weekTotalDeposit += memberDeposit;
@@ -990,11 +1170,28 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
         repayment: mRepayment,
         balanceAmount: newSavings,
         outstandingAmount: newLoan,
-        approvalStatus: isMemberApproved ? ('approved' as const) : ('pending' as const),
+        approvalStatus: memberStatus,
+        rejectedLoanAmount: mRejectedLoanAmount,
+        rejectedRepaymentAmount: mRejectedRepaymentAmount,
         depositId: dep?.id || null,
         depositItemId: (it as any)?.id || null,
         loanIds: mLoans.map((l) => l.id),
         repaymentIds: mRepayments.map((r) => r.id),
+        loans: [...mLoans, ...mRejectedLoans].map((l) => ({
+          id: l.id,
+          loanNo: l.loanNo,
+          principalAmount: l.principalAmount,
+          status: l.status,
+          approvalStatus: l.approvalStatus,
+        })),
+        repayments: [...mRepayments, ...mRejectedRepayments].map((r) => ({
+          id: r.id,
+          loanId: r.loanId,
+          amountPaid: r.amountPaid,
+          principalDeducted: r.principalDeducted,
+          interestDeducted: r.interestDeducted,
+          approvalStatus: r.approvalStatus,
+        })),
       };
 
       memberHistories[m.id].push({
@@ -1011,7 +1208,9 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
         repayment: mRepayment,
         balanceAmount: newSavings,
         outstandingAmount: newLoan,
-        approvalStatus: isMemberApproved ? 'approved' : 'pending',
+        approvalStatus: memberStatus,
+        rejectedLoanAmount: mRejectedLoanAmount,
+        rejectedRepaymentAmount: mRejectedRepaymentAmount,
       });
 
       return memberRecord;
@@ -1021,7 +1220,13 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     runningOutstandingLoan = Math.max(0, runningOutstandingLoan + weekLoanDisbursed - weekPrincipalRepaid);
 
     const isCurrentWeek = idx === sortedWeekBuckets.length - 1;
-    const isWeekFullyApproved = totalMembers > 0 && weekApprovedMembers === totalMembers;
+    const isWeekFullyResolved = totalMembers > 0 && weekApprovedMembers === totalMembers;
+    const weekHasActive = weekTotalDeposit > 0 || weekLoanDisbursed > 0 || weekRepayment > 0;
+    const weekStatus: 'approved' | 'pending' | 'rejected' = !isWeekFullyResolved
+      ? 'pending'
+      : !weekHasActive && weekRejectedMembers > 0
+        ? 'rejected'
+        : 'approved';
 
     return {
       weekNo,
@@ -1039,9 +1244,10 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
       boxAmount: runningBoxAmount,
       outstandingAmount: runningOutstandingLoan,
       approvedCount: weekApprovedMembers,
+      rejectedCount: weekRejectedMembers,
       totalCount: totalMembers,
       approvalRatio: `${weekApprovedMembers}/${totalMembers}`,
-      approvalStatus: isWeekFullyApproved ? ('approved' as const) : ('pending' as const),
+      approvalStatus: weekStatus,
       isCurrentWeek,
       depositId: dep?.id || null,
       members: memberDetails,
@@ -1089,19 +1295,12 @@ export async function approveMemberWeekly(
   const now = new Date();
   const { weekStartYMD, weekEndYMD } = getWeekRangeYMD(input.weekDate);
 
-  // 1. If deposit exists in that week, update the member's depositItem
+  // 1. Deposits are auto-approved; on reject only revert legacy pending deposit items, keeping valid savings intact.
   const [dep] = await tx
     .select()
     .from(deposits)
     .where(and(eq(deposits.groupId, input.groupId), gte(deposits.date, weekStartYMD), lte(deposits.date, weekEndYMD)))
     .limit(1);
-
-  const deltasByCycle = new Map<string | null, MemberCycleDelta[]>();
-  const pushDelta = (cycleId: string | null, d: MemberCycleDelta) => {
-    const arr = deltasByCycle.get(cycleId) ?? [];
-    arr.push(d);
-    deltasByCycle.set(cycleId, arr);
-  };
 
   if (dep) {
     const [oldItem] = await tx
@@ -1110,117 +1309,71 @@ export async function approveMemberWeekly(
       .where(and(eq(depositItems.depositId, dep.id), eq(depositItems.memberId, input.memberId)))
       .limit(1);
 
-    await tx
-      .update(depositItems)
-      .set({
-        approvalStatus: newStatus,
-        approvedBy: adminUserId,
-        approvedAt: now,
-      })
-      .where(and(eq(depositItems.depositId, dep.id), eq(depositItems.memberId, input.memberId)));
-
-    // Check if all items for this deposit are now approved
-    const allItems = await tx.select().from(depositItems).where(eq(depositItems.depositId, dep.id));
-    const allApproved = allItems.length > 0 && allItems.every((it) => it.approvalStatus === 'approved');
-    const nextDepStatus = allApproved ? 'approved' : dep.approvalStatus;
-    if (allApproved) {
+    if (oldItem && (input.action === 'approve' || oldItem.approvalStatus === 'pending')) {
       await tx
-        .update(deposits)
-        .set({ approvalStatus: 'approved', approvedBy: adminUserId, approvedAt: now })
-        .where(eq(deposits.id, dep.id));
-    }
+        .update(depositItems)
+        .set({
+          approvalStatus: newStatus,
+          approvedBy: adminUserId,
+          approvedAt: now,
+        })
+        .where(eq(depositItems.id, oldItem.id));
 
-    if (oldItem) {
+      const allItems = await tx.select().from(depositItems).where(eq(depositItems.depositId, dep.id));
+      const allApproved = allItems.length > 0 && allItems.every((it) => it.approvalStatus === 'approved');
+      const allPendingOrRejected =
+        input.action === 'reject' &&
+        dep.approvalStatus === 'pending' &&
+        allItems.every((it) => it.approvalStatus === 'rejected');
+      const nextDepStatus = allApproved ? 'approved' : allPendingOrRejected ? 'rejected' : dep.approvalStatus;
+
+      if (nextDepStatus !== dep.approvalStatus) {
+        await tx
+          .update(deposits)
+          .set({ approvalStatus: nextDepStatus, approvedBy: adminUserId, approvedAt: now })
+          .where(eq(deposits.id, dep.id));
+      }
+
       const wasActive = dep.approvalStatus !== 'rejected' && oldItem.approvalStatus !== 'rejected';
       const nowActive = nextDepStatus !== 'rejected' && newStatus !== 'rejected';
       if (wasActive !== nowActive) {
         const sign = nowActive ? 1 : -1;
-        pushDelta(dep.cycleId, {
-          memberId: input.memberId,
-          stamps: sign * oldItem.stamps,
-          deposit: sign * oldItem.amount,
-          memberBalance: sign * oldItem.amount,
-          cycleBalance: sign * oldItem.amount,
-        });
+        await applyCycleDelta(tx, input.groupId, dep.cycleId, [
+          {
+            memberId: input.memberId,
+            stamps: sign * oldItem.stamps,
+            deposit: sign * oldItem.amount,
+            memberBalance: sign * oldItem.amount,
+            cycleBalance: sign * oldItem.amount,
+          },
+        ]);
       }
     }
   }
 
-  // 2. Loans for this member in that week
+  // 2. Loans & Repayments for this member in that week.
+  // Reject repayments BEFORE loans so paid loans reopen and getLoanRemainingPrincipals stays exact;
+  // approve loans BEFORE repayments so closed status & principal totals settle in order.
   const weekLoanCond = and(
     eq(loans.groupId, input.groupId),
     eq(loans.memberId, input.memberId),
     gte(loans.date, weekStartYMD),
     lte(loans.date, weekEndYMD),
-  );
-  const oldLoans = await tx.select().from(loans).where(weekLoanCond);
-  await tx
-    .update(loans)
-    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
-    .where(weekLoanCond);
-  if (oldLoans.length > 0) {
-    const outMap = await getLoanRemainingPrincipals(tx, oldLoans);
-    for (const ln of oldLoans) {
-      const wasActive = ln.approvalStatus !== 'rejected';
-      const nowActive = newStatus !== 'rejected';
-      if (wasActive !== nowActive) {
-        const sign = nowActive ? 1 : -1;
-        const rem = outMap.get(ln.id) ?? 0;
-        pushDelta(ln.cycleId, {
-          memberId: ln.memberId,
-          numberOfLoans: sign,
-          loan: sign * ln.principalAmount,
-          outstanding: sign * rem,
-          cycleBalance: -sign * ln.principalAmount,
-        });
-      }
-    }
-  }
-
-  // 3. Repayments for this member in that week
+  )!;
   const weekRepCond = and(
     eq(repayments.groupId, input.groupId),
     eq(repayments.memberId, input.memberId),
     gte(repayments.date, weekStartYMD),
     lte(repayments.date, weekEndYMD),
-  );
-  const oldReps = await tx
-    .select({
-      rep: repayments,
-      loanCycleId: loans.cycleId,
-    })
-    .from(repayments)
-    .leftJoin(loans, eq(loans.id, repayments.loanId))
-    .where(weekRepCond);
-  await tx
-    .update(repayments)
-    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
-    .where(weekRepCond);
-  for (const { rep } of oldReps) {
-    const wasActive = rep.approvalStatus !== 'rejected';
-    const nowActive = newStatus !== 'rejected';
-    if (wasActive !== nowActive) {
-      const sign = nowActive ? 1 : -1;
-      pushDelta(rep.cycleId, {
-        memberId: rep.memberId,
-        repaymentsPrincipal: sign * rep.principalDeducted,
-        repaymentsInterest: sign * rep.interestDeducted,
-        outstanding: -sign * rep.principalDeducted,
-        interestOutstanding: -sign * rep.interestDeducted,
-        cycleBalance: sign * rep.amountPaid,
-      });
-    }
-  }
+  )!;
 
-  for (const [cid, list] of deltasByCycle.entries()) {
-    await applyCycleDelta(tx, input.groupId, cid, list);
-  }
+  await applyScopedLoansAndRepaymentsApproval(tx, input.groupId, adminUserId, weekLoanCond, weekRepCond, newStatus, now);
 
   return { ok: true, groupId: input.groupId, weekDate: input.weekDate, memberId: input.memberId, status: newStatus };
 }
 
 /**
- * Approves all transactions for all members in a given week.
+ * Approves or rejects transactions for all members in a given week.
  */
 export async function approveWeekAll(
   tx: Db,
@@ -1230,20 +1383,15 @@ export async function approveWeekAll(
   const newStatus = input.action === 'approve' ? ('approved' as const) : ('rejected' as const);
   const now = new Date();
   const { weekStartYMD, weekEndYMD } = getWeekRangeYMD(input.weekDate);
-  const deltasByCycle = new Map<string | null, MemberCycleDelta[]>();
-  const pushDelta = (cycleId: string | null, d: MemberCycleDelta) => {
-    const arr = deltasByCycle.get(cycleId) ?? [];
-    arr.push(d);
-    deltasByCycle.set(cycleId, arr);
-  };
 
-  // 1. Deposits & deposit items
+  // 1. Deposits & deposit items (on reject, only revert pending deposits; keep auto-approved savings intact)
   const deps = await tx
     .select()
     .from(deposits)
     .where(and(eq(deposits.groupId, input.groupId), gte(deposits.date, weekStartYMD), lte(deposits.date, weekEndYMD)));
 
   for (const dep of deps) {
+    if (input.action === 'reject' && dep.approvalStatus === 'approved') continue;
     const oldItems = await tx.select().from(depositItems).where(eq(depositItems.depositId, dep.id));
     await tx
       .update(deposits)
@@ -1256,11 +1404,12 @@ export async function approveWeekAll(
       .where(eq(depositItems.depositId, dep.id));
 
     const nowActive = newStatus !== 'rejected';
+    const depDeltas: MemberCycleDelta[] = [];
     for (const it of oldItems) {
       const wasActive = dep.approvalStatus !== 'rejected' && it.approvalStatus !== 'rejected';
       if (wasActive !== nowActive) {
         const sign = nowActive ? 1 : -1;
-        pushDelta(dep.cycleId, {
+        depDeltas.push({
           memberId: it.memberId,
           stamps: sign * it.stamps,
           deposit: sign * it.amount,
@@ -1269,71 +1418,20 @@ export async function approveWeekAll(
         });
       }
     }
-  }
-
-  // 2. Loans
-  const weekLoanCond = and(eq(loans.groupId, input.groupId), gte(loans.date, weekStartYMD), lte(loans.date, weekEndYMD));
-  const oldLoans = await tx.select().from(loans).where(weekLoanCond);
-  await tx
-    .update(loans)
-    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
-    .where(weekLoanCond);
-  if (oldLoans.length > 0) {
-    const outMap = await getLoanRemainingPrincipals(tx, oldLoans);
-    for (const ln of oldLoans) {
-      const wasActive = ln.approvalStatus !== 'rejected';
-      const nowActive = newStatus !== 'rejected';
-      if (wasActive !== nowActive) {
-        const sign = nowActive ? 1 : -1;
-        const rem = outMap.get(ln.id) ?? 0;
-        pushDelta(ln.cycleId, {
-          memberId: ln.memberId,
-          numberOfLoans: sign,
-          loan: sign * ln.principalAmount,
-          outstanding: sign * rem,
-          cycleBalance: -sign * ln.principalAmount,
-        });
-      }
+    if (depDeltas.length > 0) {
+      await applyCycleDelta(tx, input.groupId, dep.cycleId, depDeltas);
     }
   }
 
-  // 3. Repayments
+  // 2. Loans & Repayments in that week (repayments first on reject, loans first on approve)
+  const weekLoanCond = and(eq(loans.groupId, input.groupId), gte(loans.date, weekStartYMD), lte(loans.date, weekEndYMD))!;
   const weekRepCond = and(
     eq(repayments.groupId, input.groupId),
     gte(repayments.date, weekStartYMD),
     lte(repayments.date, weekEndYMD),
-  );
-  const oldReps = await tx
-    .select({
-      rep: repayments,
-      loanCycleId: loans.cycleId,
-    })
-    .from(repayments)
-    .leftJoin(loans, eq(loans.id, repayments.loanId))
-    .where(weekRepCond);
-  await tx
-    .update(repayments)
-    .set({ approvalStatus: newStatus, approvedBy: adminUserId, approvedAt: now })
-    .where(weekRepCond);
-  for (const { rep } of oldReps) {
-    const wasActive = rep.approvalStatus !== 'rejected';
-    const nowActive = newStatus !== 'rejected';
-    if (wasActive !== nowActive) {
-      const sign = nowActive ? 1 : -1;
-      pushDelta(rep.cycleId, {
-        memberId: rep.memberId,
-        repaymentsPrincipal: sign * rep.principalDeducted,
-        repaymentsInterest: sign * rep.interestDeducted,
-        outstanding: -sign * rep.principalDeducted,
-        interestOutstanding: -sign * rep.interestDeducted,
-        cycleBalance: sign * rep.amountPaid,
-      });
-    }
-  }
+  )!;
 
-  for (const [cid, list] of deltasByCycle.entries()) {
-    await applyCycleDelta(tx, input.groupId, cid, list);
-  }
+  await applyScopedLoansAndRepaymentsApproval(tx, input.groupId, adminUserId, weekLoanCond, weekRepCond, newStatus, now);
 
   return { ok: true, groupId: input.groupId, weekDate: input.weekDate, status: newStatus };
 }
@@ -1444,7 +1542,7 @@ export async function editMemberWeekly(
     }
   }
 
-  // 2. If loan amount is provided, update loan in that week
+  // 2. If loan amount is provided, update non-rejected loan in that week
   if (input.loanDisbursed !== undefined) {
     const [loan] = await tx
       .select()
@@ -1455,6 +1553,7 @@ export async function editMemberWeekly(
           eq(loans.memberId, input.memberId),
           gte(loans.date, weekStartYMD),
           lte(loans.date, weekEndYMD),
+          ne(loans.approvalStatus, 'rejected'),
         ),
       )
       .limit(1);
@@ -1489,7 +1588,7 @@ export async function editMemberWeekly(
     }
   }
 
-  // 3. If repayment is provided, update repayment
+  // 3. If repayment is provided, update non-rejected repayment
   if (input.repayment !== undefined) {
     const [row] = await tx
       .select({ rep: repayments, loanCycleId: loans.cycleId })
@@ -1501,6 +1600,7 @@ export async function editMemberWeekly(
           eq(repayments.memberId, input.memberId),
           gte(repayments.date, weekStartYMD),
           lte(repayments.date, weekEndYMD),
+          ne(repayments.approvalStatus, 'rejected'),
         ),
       )
       .limit(1);

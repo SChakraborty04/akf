@@ -292,17 +292,17 @@ class ApiClient {
     });
   }
 
-  async previewRepayment({ loanId, memberId, date, stamps }) {
+  async previewRepayment({ loanId, memberId, date, stamps, principalAmounts }) {
     return this.request('/repayments/preview', {
       method: 'POST',
-      body: JSON.stringify({ loanId, memberId, date, stamps }),
+      body: JSON.stringify({ loanId, memberId, date, stamps, principalAmounts }),
     });
   }
 
-  async createRepayment({ loanId, memberId, date, stamps, clientId }) {
+  async createRepayment({ loanId, memberId, date, stamps, principalAmounts, clientId }) {
     return this.request('/repayments', {
       method: 'POST',
-      body: JSON.stringify({ loanId, memberId, date, stamps, clientId }),
+      body: JSON.stringify({ loanId, memberId, date, stamps, principalAmounts, clientId }),
     });
   }
 }

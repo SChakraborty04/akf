@@ -1,6 +1,6 @@
-import { and, count, desc, eq, gte, lte, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gte, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { ledgerEntries, members } from '../db/schema';
+import { deposits, ledgerEntries, loans, members, repayments } from '../db/schema';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 
 export type LedgerInsert = typeof ledgerEntries.$inferInsert;
@@ -19,7 +19,12 @@ export type LedgerFilters = {
 };
 
 function where(groupId: string, f: LedgerFilters): SQL {
-  const conds: (SQL | undefined)[] = [eq(ledgerEntries.groupId, groupId)];
+  const conds: (SQL | undefined)[] = [
+    eq(ledgerEntries.groupId, groupId),
+    or(isNull(ledgerEntries.depositId), ne(deposits.approvalStatus, 'rejected')),
+    or(isNull(ledgerEntries.loanId), ne(loans.approvalStatus, 'rejected')),
+    or(isNull(ledgerEntries.repaymentId), ne(repayments.approvalStatus, 'rejected')),
+  ];
   if (f.type) conds.push(eq(ledgerEntries.type, f.type));
   if (f.memberId) conds.push(eq(ledgerEntries.memberId, f.memberId));
   if (f.from) conds.push(gte(ledgerEntries.date, f.from));
@@ -52,6 +57,9 @@ export async function listLedger(db: Db, groupId: string, filters: LedgerFilters
     })
     .from(ledgerEntries)
     .leftJoin(members, eq(members.id, ledgerEntries.memberId))
+    .leftJoin(deposits, eq(deposits.id, ledgerEntries.depositId))
+    .leftJoin(loans, eq(loans.id, ledgerEntries.loanId))
+    .leftJoin(repayments, eq(repayments.id, ledgerEntries.repaymentId))
     .where(w)
     .orderBy(desc(ledgerEntries.date), desc(ledgerEntries.createdAt), desc(ledgerEntries.id));
 
@@ -63,8 +71,17 @@ export async function listLedger(db: Db, groupId: string, filters: LedgerFilters
         debit: sql<number>`coalesce(sum(case when ${ledgerEntries.type} = 'loan' then ${ledgerEntries.amount} else 0 end), 0)::int`,
       })
       .from(ledgerEntries)
+      .leftJoin(deposits, eq(deposits.id, ledgerEntries.depositId))
+      .leftJoin(loans, eq(loans.id, ledgerEntries.loanId))
+      .leftJoin(repayments, eq(repayments.id, ledgerEntries.repaymentId))
       .where(w),
-    db.select({ value: count() }).from(ledgerEntries).where(w),
+    db
+      .select({ value: count() })
+      .from(ledgerEntries)
+      .leftJoin(deposits, eq(deposits.id, ledgerEntries.depositId))
+      .leftJoin(loans, eq(loans.id, ledgerEntries.loanId))
+      .leftJoin(repayments, eq(repayments.id, ledgerEntries.repaymentId))
+      .where(w),
   ]);
 
   return {

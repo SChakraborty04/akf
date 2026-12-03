@@ -14,7 +14,7 @@ import {
 import { useLanguage } from '../context/LanguageContext';
 import { useData } from '../context/DataContext';
 import { useToast } from '../context/ToastContext';
-import { calculateLoanDetails, processRepaymentWaterfall } from '../utils/calculations';
+import { calculateLoanDetails } from '../utils/calculations';
 import { formatCurrency } from '../utils/formatters';
 import {
   getLatestAllowedMeetingDate,
@@ -28,6 +28,8 @@ import {
 import ShapeIcon, { getShapeMeta, getLocalizedShapeName } from './ShapeIcon';
 import MeetingDatePicker from './MeetingDatePicker';
 import LoadingButton from './LoadingButton';
+
+const PRINCIPAL_DENOMINATIONS = [100, 200, 500, 1000, 5000, 10000];
 
 export default function QuickActionModal({ isOpen, onClose, defaultMode = 'deposit' }) {
   const { language, t } = useLanguage();
@@ -74,6 +76,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   const [selectedMemberId, setSelectedMemberId] = useState('');
   const [selectedLoanId, setSelectedLoanId] = useState('');
   const [addedStamps, setAddedStamps] = useState([]);
+  const [addedPrincipals, setAddedPrincipals] = useState([]);
   const wasOpenRef = useRef(false);
 
   // Reset or initialize state only when modal transitions to open
@@ -94,6 +97,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     );
     setNote('');
     setAddedStamps([]);
+    setAddedPrincipals([]);
     setIsSubmitting(false);
 
     const initialStamps = {};
@@ -245,10 +249,38 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     toast.success(t('stampRemoved'));
   };
 
+  const totalPrincipalValue = addedPrincipals.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+  const handleAddPrincipalRow = () => {
+    const remainingPrin = Math.max(0, repaymentPrincipalOutstanding - totalPrincipalValue);
+    const suggested =
+      [...PRINCIPAL_DENOMINATIONS].reverse().find((v) => v <= remainingPrin) ||
+      PRINCIPAL_DENOMINATIONS[0];
+    setAddedPrincipals((prev) => [
+      ...prev,
+      {
+        id: 'pr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        amount: suggested,
+      },
+    ]);
+  };
+
+  const handlePrincipalAmountChange = (rowId, nextAmount) => {
+    const parsed = Number(nextAmount) || PRINCIPAL_DENOMINATIONS[0];
+    setAddedPrincipals((prev) =>
+      prev.map((row) => (row.id === rowId ? { ...row, amount: parsed } : row))
+    );
+  };
+
+  const handleDeletePrincipalRow = (rowId) => {
+    setAddedPrincipals((prev) => prev.filter((row) => row.id !== rowId));
+  };
+
   const handleSwitchMode = (nextMode) => {
     if (mode === nextMode) return;
     setMode(nextMode);
     setAddedStamps([]);
+    setAddedPrincipals([]);
     if (nextMode === 'repayment' && members.length > 0) {
       const curOut = Number(
         members.find((m) => m.id === selectedMemberId)?.cycleStats?.totalOutstanding ?? 0
@@ -266,31 +298,32 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
   };
 
   const totalStampsValue = addedStamps.reduce((sum, st) => sum + Number(st.value || 0), 0);
+  const totalRepaymentValue =
+    mode === 'repayment' ? totalStampsValue + totalPrincipalValue : totalStampsValue;
 
   const repaymentWaterfall =
-    mode === 'repayment' && repaymentTotalOutstanding > 0 && totalStampsValue > 0
-      ? hasCycleStats
-        ? (() => {
-            const interestDeducted = Math.min(totalStampsValue, repaymentInterestOutstanding);
-            const remAfterInt = Math.max(0, totalStampsValue - interestDeducted);
-            const principalDeducted = Math.min(repaymentPrincipalOutstanding, remAfterInt);
-            const excess = Math.max(0, totalStampsValue - repaymentTotalOutstanding);
-            const newTotalOutstanding = Math.max(
-              0,
-              repaymentTotalOutstanding - (interestDeducted + principalDeducted)
-            );
-            return {
-              amountPaid: totalStampsValue,
-              interestDeducted,
-              principalDeducted,
-              excess,
-              newTotalOutstanding,
-              willBeFullyPaid: excess === 0 && newTotalOutstanding <= 0,
-            };
-          })()
-        : currentLoan
-          ? processRepaymentWaterfall(currentLoan, repayments, totalStampsValue, date)
-          : null
+    mode === 'repayment' && repaymentTotalOutstanding > 0 && totalRepaymentValue > 0
+      ? (() => {
+          const interestDeducted = Math.min(totalStampsValue, repaymentInterestOutstanding);
+          const principalDeducted = Math.min(repaymentPrincipalOutstanding, totalPrincipalValue);
+          const interestExcess = Math.max(0, totalStampsValue - repaymentInterestOutstanding);
+          const principalExcess = Math.max(0, totalPrincipalValue - repaymentPrincipalOutstanding);
+          const excess = interestExcess + principalExcess;
+          const newTotalOutstanding = Math.max(
+            0,
+            repaymentTotalOutstanding - (interestDeducted + principalDeducted)
+          );
+          return {
+            amountPaid: totalRepaymentValue,
+            interestDeducted,
+            principalDeducted,
+            interestExcess,
+            principalExcess,
+            excess,
+            newTotalOutstanding,
+            willBeFullyPaid: excess === 0 && newTotalOutstanding <= 0,
+          };
+        })()
       : null;
 
   // Form Submission with complete negative/positive toast validations
@@ -357,13 +390,25 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
           toast.error(t('noActiveLoansForMember'));
           return;
         }
-        if (addedStamps.length === 0 || totalStampsValue <= 0) {
-          toast.error(t('errAddRepaymentStamp'));
+        if ((addedStamps.length === 0 && addedPrincipals.length === 0) || totalRepaymentValue <= 0) {
+          toast.error(t('errAddRepaymentEntry'));
           return;
         }
-        if (totalStampsValue > repaymentTotalOutstanding) {
+        if (totalStampsValue > repaymentInterestOutstanding) {
           toast.error(
-            t('errOverpaymentExceeded').replace('{limit}', formatCurrency(repaymentTotalOutstanding))
+            t('errInterestOverpaymentExceeded').replace(
+              '{limit}',
+              formatCurrency(repaymentInterestOutstanding)
+            )
+          );
+          return;
+        }
+        if (totalPrincipalValue > repaymentPrincipalOutstanding) {
+          toast.error(
+            t('errPrincipalOverpaymentExceeded').replace(
+              '{limit}',
+              formatCurrency(repaymentPrincipalOutstanding)
+            )
           );
           return;
         }
@@ -417,12 +462,13 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
           loanId: selectedLoanId || undefined,
           memberId: selectedMemberId,
           memberName: currentMember?.name || t('defaultMemberLabel'),
-          amountPaid: totalStampsValue,
+          amountPaid: totalRepaymentValue,
           date,
           stamps: addedStamps.map((st) => ({
             shape: st.shapeId,
             value: st.value,
           })),
+          principalAmounts: addedPrincipals.map((p) => Number(p.amount)),
         });
 
         if (result?.success === false) {
@@ -1024,14 +1070,14 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                       </div>
                     )}
 
-                    {/* Add Stamp Section for Repayment */}
+                    {/* Section 1: Interest Repayment (Shape Stamps) */}
                     {selectedMemberId && repaymentTotalOutstanding > 0 && (
-                      <div className="space-y-2.5">
+                      <div className="space-y-2.5 bg-cyan-50/40 border border-cyan-200/80 rounded-2xl p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-extrabold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
+                          <span className="text-xs font-extrabold text-cyan-950 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
                             <Coins className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
                             <span className="truncate">
-                              {t('repaymentStampsTitle')} ({addedStamps.length})
+                              {t('interestRepaymentTitle')} ({addedStamps.length})
                             </span>
                           </span>
                           <LoadingButton
@@ -1046,11 +1092,11 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                         </div>
 
                         {addedStamps.length === 0 ? (
-                          <div className="bg-slate-50 border border-dashed border-slate-300 rounded-2xl p-4 text-center text-xs text-slate-400">
+                          <div className="bg-white border border-dashed border-slate-300 rounded-xl p-3 text-center text-xs text-slate-400">
                             {t('noStampsAdded')}
                           </div>
                         ) : (
-                          <div className="space-y-2 max-h-44 overflow-y-auto pr-0.5">
+                          <div className="space-y-2 max-h-40 overflow-y-auto pr-0.5">
                             {addedStamps.map((stamp, index) => {
                               const meta = getShapeMeta(stamp.shapeId);
                               return (
@@ -1112,18 +1158,129 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                           </div>
                         )}
 
+                        <div className="flex items-center justify-between text-[11px] bg-white px-2.5 py-1.5 rounded-xl border border-cyan-200/80">
+                          <span className="text-slate-500 font-semibold">{t('interestSubtotalLabel')}:</span>
+                          <span
+                            className={`font-black ${
+                              totalStampsValue > repaymentInterestOutstanding
+                                ? 'text-rose-600'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {formatCurrency(totalStampsValue)} / {formatCurrency(repaymentInterestOutstanding)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Section 2: Principal Repayment (Dropdown Denominations) */}
+                    {selectedMemberId && repaymentTotalOutstanding > 0 && (
+                      <div className="space-y-2.5 bg-emerald-50/40 border border-emerald-200/80 rounded-2xl p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-emerald-950 uppercase tracking-wider flex items-center space-x-1.5 min-w-0">
+                            <HandCoins className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            <span className="truncate">
+                              {t('principalRepaymentTitle')} ({addedPrincipals.length})
+                            </span>
+                          </span>
+                          <LoadingButton
+                            type="button"
+                            minLoaderMs={120}
+                            onClick={handleAddPrincipalRow}
+                            className="bg-emerald-700 hover:bg-emerald-800 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 shadow-xs transition-all shrink-0 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{t('addPrincipalRow')}</span>
+                          </LoadingButton>
+                        </div>
+
+                        {addedPrincipals.length === 0 ? (
+                          <div className="bg-white border border-dashed border-slate-300 rounded-xl p-3 text-center text-xs text-slate-400">
+                            {t('noPrincipalAdded')}
+                          </div>
+                        ) : (
+                          <div className="space-y-2 max-h-40 overflow-y-auto pr-0.5">
+                            {addedPrincipals.map((entry, index) => (
+                              <div
+                                key={entry.id}
+                                className="bg-white p-2 rounded-xl border border-slate-200 shadow-2xs flex items-center space-x-2 animate-fadeIn"
+                              >
+                                <span className="text-[10px] font-black text-slate-400 w-4 text-center shrink-0">
+                                  #{index + 1}
+                                </span>
+
+                                <div className="flex-1 min-w-0">
+                                  <select
+                                    value={entry.amount}
+                                    onChange={(e) =>
+                                      handlePrincipalAmountChange(entry.id, e.target.value)
+                                    }
+                                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-bold text-slate-800 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                  >
+                                    {PRINCIPAL_DENOMINATIONS.map((val) => (
+                                      <option key={val} value={val}>
+                                        {formatCurrency(val)}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                <div className="text-right px-1 shrink-0">
+                                  <span className="text-xs font-black text-emerald-800 block whitespace-nowrap">
+                                    {formatCurrency(entry.amount)}
+                                  </span>
+                                </div>
+
+                                <LoadingButton
+                                  type="button"
+                                  iconOnly
+                                  minLoaderMs={100}
+                                  onClick={() => handleDeletePrincipalRow(entry.id)}
+                                  className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors shrink-0 flex items-center justify-center cursor-pointer"
+                                  title={t('deleteStamp')}
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </LoadingButton>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between text-[11px] bg-white px-2.5 py-1.5 rounded-xl border border-emerald-200/80">
+                          <span className="text-slate-500 font-semibold">{t('principalSubtotalLabel')}:</span>
+                          <span
+                            className={`font-black ${
+                              totalPrincipalValue > repaymentPrincipalOutstanding
+                                ? 'text-rose-600'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {formatCurrency(totalPrincipalValue)} / {formatCurrency(repaymentPrincipalOutstanding)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Combined Total & Breakdown Preview */}
+                    {selectedMemberId && repaymentTotalOutstanding > 0 && (
+                      <div className="space-y-2.5">
                         {/* Total Value */}
-                        <div className="bg-cyan-900 text-white p-3 rounded-2xl flex items-center justify-between shadow-xs">
+                        <div className="bg-cyan-900 text-white p-3 rounded-2xl flex items-center justify-between shadow-xs gap-2">
                           <div>
                             <span className="text-[10px] text-cyan-200 uppercase font-bold block">
                               {t('totalRepaymentValue')}
                             </span>
                             <span className="text-base font-black text-white">
-                              {formatCurrency(totalStampsValue)}
+                              {formatCurrency(totalRepaymentValue)}
                             </span>
                           </div>
                           <div className="text-right text-[11px] text-cyan-200 font-medium">
-                            <span>{t('stampsSelectedCount').replace('{count}', addedStamps.length)}</span>
+                            <div>
+                              {t('interestLabel')}: {formatCurrency(totalStampsValue)}
+                            </div>
+                            <div>
+                              {t('principalLabel')}: {formatCurrency(totalPrincipalValue)}
+                            </div>
                           </div>
                         </div>
 
@@ -1138,14 +1295,41 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                                 </span>
                               )}
                             </div>
-                            {repaymentWaterfall.excess > 0 && (
+                            {repaymentWaterfall.interestExcess > 0 && (
                               <div className="bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center space-x-1.5">
                                 <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                                 <span>
-                                  {t('overpaymentWarning').replace('{excess}', formatCurrency(repaymentWaterfall.excess))}
+                                  {t('interestOverpaymentWarning').replace(
+                                    '{excess}',
+                                    formatCurrency(repaymentWaterfall.interestExcess)
+                                  )}
                                 </span>
                               </div>
                             )}
+                            {repaymentWaterfall.principalExcess > 0 && (
+                              <div className="bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center space-x-1.5">
+                                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {t('principalOverpaymentWarning').replace(
+                                    '{excess}',
+                                    formatCurrency(repaymentWaterfall.principalExcess)
+                                  )}
+                                </span>
+                              </div>
+                            )}
+                            {repaymentWaterfall.interestExcess === 0 &&
+                              repaymentWaterfall.principalExcess === 0 &&
+                              repaymentWaterfall.excess > 0 && (
+                                <div className="bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center space-x-1.5">
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {t('overpaymentWarning').replace(
+                                      '{excess}',
+                                      formatCurrency(repaymentWaterfall.excess)
+                                    )}
+                                  </span>
+                                </div>
+                              )}
                             <div className="grid grid-cols-2 gap-2 pt-1">
                               <div className="bg-white p-2 rounded-xl border border-slate-200">
                                 <span className="text-[10px] text-slate-400 block font-semibold">

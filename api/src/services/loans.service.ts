@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, lte, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, lte, ne, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { groups, loanShapes, loanStamps, loans, members } from '../db/schema';
 import { assertDateAllowed } from '../lib/dates';
@@ -55,7 +55,7 @@ type LoanListRow = {
 };
 
 function where(groupId: string, f: LoanFilters): SQL {
-  const conds: (SQL | undefined)[] = [eq(loans.groupId, groupId)];
+  const conds: (SQL | undefined)[] = [eq(loans.groupId, groupId), ne(loans.approvalStatus, 'rejected')];
   if (f.from) conds.push(gte(loans.date, f.from));
   if (f.to) conds.push(lte(loans.date, f.to));
   if (f.memberId) conds.push(eq(loans.memberId, f.memberId));

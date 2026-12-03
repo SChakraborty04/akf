@@ -312,6 +312,159 @@ describe('User API Business Routes', () => {
     expect(ledgerM2.length).toBe(1);
   });
 
+  test('Split loan repayment uses shapes for interest and dropdown denominations for principal consistently across cycles and member_cycle', async () => {
+    const { db, request, base, token } = await createTestApp();
+    const t = await token();
+
+    const membersRes = await request('/v1/members', { token: t });
+    const m3 = membersRes.json.data[2];
+
+    const grpInit = await request('/v1/group', { token: t });
+    const cycleId = grpInit.json.data.cycle.id;
+
+    // Seed m3 in member_cycle with ₹2,000 principal + ₹40 accrued interest = ₹2,040 total_outstanding
+    await db.insert(memberCycle).values({
+      groupId: base.groupId,
+      cycleId,
+      memberId: m3.id,
+      totalDeposit: 1500,
+      totalStamps: 30,
+      totalNumberOfLoans: 1,
+      totalLoan: 2000,
+      totalOutstanding: 2040,
+      interestOutstanding: 40,
+      currentBalance: 1500,
+    });
+    await db
+      .update(cycles)
+      .set({ totalLoan: 2000, totalOutstanding: 2000, currentBalance: 5000 })
+      .where(eq(cycles.id, cycleId));
+
+    // Reject invalid principal denomination (not in 100, 200, 500, 1000, 5000, 10000)
+    const badDenom = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-05',
+        stamps: [],
+        principalAmounts: [300],
+      },
+    });
+    expect(badDenom.status).toBe(422);
+
+    // Reject interest shapes exceeding interest_outstanding (star = 100 > 40)
+    const overInt = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-05',
+        stamps: [{ shape: 'star' }], // 100 > 40
+        principalAmounts: [500],
+      },
+    });
+    expect(overInt.status).toBe(422);
+    expect(overInt.json.error.code).toBe('OVERPAYMENT_INTEREST');
+
+    // Reject principal dropdowns exceeding principal_outstanding (5000 > 2000)
+    const overPrin = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-05',
+        stamps: [{ shape: 'circle' }, { shape: 'circle' }], // 40
+        principalAmounts: [5000],
+      },
+    });
+    expect(overPrin.status).toBe(422);
+    expect(overPrin.json.error.code).toBe('OVERPAYMENT_PRINCIPAL');
+
+    // Preview valid split repayment: 2x circle (₹40 interest) + [100, 500] (₹600 principal) = ₹640
+    const splitPreview = await request('/v1/repayments/preview', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-05',
+        stamps: [{ shape: 'circle' }, { shape: 'circle' }],
+        principalAmounts: [100, 500],
+      },
+    });
+    expect(splitPreview.status).toBe(200);
+    expect(splitPreview.json.data.amountPaid).toBe(640);
+    expect(splitPreview.json.data.waterfall.interestDeducted).toBe(40);
+    expect(splitPreview.json.data.waterfall.principalDeducted).toBe(600);
+    expect(splitPreview.json.data.waterfall.newInterestOutstanding).toBe(0);
+    expect(splitPreview.json.data.waterfall.newRemainingPrincipal).toBe(1400);
+    expect(splitPreview.json.data.valid).toBe(true);
+
+    // Execute split repayment
+    const splitRep = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-05',
+        stamps: [{ shape: 'circle' }, { shape: 'circle' }],
+        principalAmounts: [100, 500],
+      },
+    });
+    expect(splitRep.status).toBe(201);
+    expect(splitRep.json.data.amountPaid).toBe(640);
+    expect(splitRep.json.data.interestDeducted).toBe(40);
+    expect(splitRep.json.data.principalDeducted).toBe(600);
+    expect(splitRep.json.data.stamps.length).toBe(2);
+    expect(splitRep.json.data.loanRemainingPrincipal).toBe(1400);
+
+    let [mcAfter] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m3.id)));
+    expect(mcAfter.interestOutstanding).toBe(0);
+    expect(mcAfter.totalOutstanding).toBe(1400);
+    expect(mcAfter.totalRepaymentsInterest).toBe(40);
+    expect(mcAfter.totalRepaymentsPrincipal).toBe(600);
+
+    let [cycleAfter] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycleAfter.totalOutstanding).toBe(1400); // 2000 - 600
+    expect(cycleAfter.totalRepaymentsInterest).toBe(40);
+    expect(cycleAfter.totalRepaymentsPrincipal).toBe(600);
+    expect(cycleAfter.currentBalance).toBe(5640); // 5000 + 640
+
+    // Principal-only repayment (0 stamps, [500] principal) when interest_outstanding = 0
+    const prinOnlyRep = await request('/v1/repayments', {
+      method: 'POST',
+      token: t,
+      json: {
+        memberId: m3.id,
+        date: '2026-02-06',
+        stamps: [],
+        principalAmounts: [500],
+      },
+    });
+    expect(prinOnlyRep.status).toBe(201);
+    expect(prinOnlyRep.json.data.amountPaid).toBe(500);
+    expect(prinOnlyRep.json.data.interestDeducted).toBe(0);
+    expect(prinOnlyRep.json.data.principalDeducted).toBe(500);
+    expect(prinOnlyRep.json.data.stamps).toEqual([]);
+    expect(prinOnlyRep.json.data.loanRemainingPrincipal).toBe(900);
+
+    [mcAfter] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m3.id)));
+    expect(mcAfter.interestOutstanding).toBe(0);
+    expect(mcAfter.totalOutstanding).toBe(900);
+    expect(mcAfter.totalRepaymentsPrincipal).toBe(1100);
+
+    [cycleAfter] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycleAfter.totalOutstanding).toBe(900);
+    expect(cycleAfter.totalRepaymentsPrincipal).toBe(1100);
+    expect(cycleAfter.currentBalance).toBe(6140); // 5640 + 500
+  });
+
   test('GET /v1/dashboard and GET /v1/snapshot return summary and full offline dataset', async () => {
     const { request, token } = await createTestApp();
     const t = await token();

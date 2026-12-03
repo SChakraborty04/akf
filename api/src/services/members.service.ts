@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, ne, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { cycles, loans, memberCycle, members } from '../db/schema';
 import { notFound } from '../lib/errors';
@@ -108,7 +108,7 @@ export async function getMemberDetail(db: Db, groupId: string, memberId: string)
         activeCount: sql<number>`count(*) filter (where ${loans.status} = 'active')::int`,
       })
       .from(loans)
-      .where(and(eq(loans.groupId, groupId), eq(loans.memberId, memberId))),
+      .where(and(eq(loans.groupId, groupId), eq(loans.memberId, memberId), ne(loans.approvalStatus, 'rejected'))),
   ]);
 
   let mcRow: MemberCycleRow | null = null;

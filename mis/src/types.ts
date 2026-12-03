@@ -218,6 +218,23 @@ export interface LedgerEntry {
   createdAt: string;
 }
 
+export interface WeeklyLoanItem {
+  id: string;
+  loanNo: number;
+  principalAmount: number;
+  status: string;
+  approvalStatus: ApprovalStatus;
+}
+
+export interface WeeklyRepaymentItem {
+  id: string;
+  loanId: string | null;
+  amountPaid: number;
+  principalDeducted: number;
+  interestDeducted: number;
+  approvalStatus: ApprovalStatus;
+}
+
 export interface WeeklyPaymentMemberDetail {
   memberId: string;
   memberName: string;
@@ -235,11 +252,15 @@ export interface WeeklyPaymentMemberDetail {
   repayment: number;
   balanceAmount: number;
   outstandingAmount: number;
-  approvalStatus: 'approved' | 'pending';
+  approvalStatus: ApprovalStatus;
+  rejectedLoanAmount?: number;
+  rejectedRepaymentAmount?: number;
   depositId: string | null;
   depositItemId: string | null;
   loanIds?: string[];
   repaymentIds?: string[];
+  loans?: WeeklyLoanItem[];
+  repayments?: WeeklyRepaymentItem[];
 }
 
 export interface WeeklyPaymentRow {
@@ -258,9 +279,10 @@ export interface WeeklyPaymentRow {
   boxAmount: number;
   outstandingAmount: number;
   approvedCount: number;
+  rejectedCount?: number;
   totalCount: number;
   approvalRatio: string;
-  approvalStatus: 'approved' | 'pending';
+  approvalStatus: ApprovalStatus;
   isCurrentWeek: boolean;
   depositId: string | null;
   members: WeeklyPaymentMemberDetail[];
@@ -280,7 +302,9 @@ export interface MemberFinanceHistoryItem {
   repayment: number;
   balanceAmount: number;
   outstandingAmount: number;
-  approvalStatus: 'approved' | 'pending';
+  approvalStatus: ApprovalStatus;
+  rejectedLoanAmount?: number;
+  rejectedRepaymentAmount?: number;
 }
 
 export interface SHGWeeklyFinanceResponse {

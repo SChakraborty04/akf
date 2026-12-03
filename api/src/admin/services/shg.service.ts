@@ -2,14 +2,17 @@ import { and, asc, count, desc, eq, ilike, inArray, or, sql, type SQL } from 'dr
 import type { Db } from '../../db/client';
 import {
   cycles,
+  depositItems,
   deposits,
   groups,
   ledgerEntries,
   loanShapes,
+  loanStamps,
   loans,
   locations,
   memberCycle,
   members,
+  repaymentStamps,
   repayments,
   systemSettings,
   users,
@@ -52,10 +55,11 @@ export type CreateShgInput = {
   startDate?: string;
   endDate?: string;
   durationWeeks?: number;
-  // Operator credentials (optional)
+  // Operator / SHG Field User credentials (optional)
   operatorUsername?: string;
   operatorPassword?: string;
   operatorFullName?: string;
+  operatorRole?: 'shg' | 'operator';
 };
 
 export type CreateMemberInput = {
@@ -359,6 +363,9 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
     input.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate)
       ? input.endDate
       : addDays(cycleStartDate, durationWeeks * 7 - 1);
+  if (cycleEndDate < cycleStartDate) {
+    throw unprocessable('Cycle endDate must be on or after startDate', 'INVALID_DATE');
+  }
   const resolvedMeetingDay = input.meetingDay?.trim() || getWeekdayNameYMD(cycleStartDate);
 
   const [group] = await tx
@@ -395,24 +402,33 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
     })
     .returning();
 
-  // Seed standard loan shapes
+  // Seed standard loan / interest shapes
   await tx.insert(loanShapes).values(DEFAULT_SHAPES.map((s) => ({ ...s, groupId: group.id })));
 
-  // Provision operator user if credentials provided
+  // Provision SHG PWA user if credentials provided (defaults to canonical `shg` role)
+  let provisionedUser: { id: string; username: string; fullName: string; role: string } | null = null;
   if (input.operatorUsername?.trim() && input.operatorPassword) {
     const normalizedUsername = input.operatorUsername.trim().toLowerCase();
     const passwordHash = await hashPassword(input.operatorPassword);
+    const resolvedRole = input.operatorRole === 'operator' ? 'operator' : 'shg';
     const [user] = await tx
       .insert(users)
       .values({
         groupId: group.id,
+        assignedGroupIds: [group.id],
         username: normalizedUsername,
         passwordHash,
-        fullName: input.operatorFullName?.trim() || `${group.name} Operator`,
-        role: 'operator',
+        fullName: input.operatorFullName?.trim() || `${group.name} User`,
+        role: resolvedRole,
         language: 'en',
       })
       .returning();
+    provisionedUser = {
+      id: user.id,
+      username: user.username,
+      fullName: user.fullName,
+      role: user.role,
+    };
     operatorUser = { id: user.id, username: user.username, fullName: user.fullName };
   }
 
@@ -422,7 +438,7 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
       ...createdCycle,
       currentWeek: currentCycleWeek(cycleStartDate, durationWeeks, today),
     },
-    operator: operatorUser,
+    operator: provisionedUser ?? operatorUser,
   };
 }
 
@@ -620,41 +636,111 @@ export async function updateAdminGroup(
 }
 
 /**
- * Permanently deletes an SHG and all associated records (ledger, repayments,
- * loans, deposits, members, shapes, cycles, operator accounts, and DO assignments).
+ * Permanently deletes an SHG and all associated records (ledger, repayment stamps,
+ * repayments, loan stamps, loans, deposit items, deposits, member_cycle, members,
+ * shapes, cycles, SHG-scoped accounts, and DO assignments).
  */
 export async function deleteAdminGroup(tx: Db, groupId: string, confirmName?: string) {
   const [group] = await tx.select().from(groups).where(eq(groups.id, groupId)).limit(1);
   if (!group) throw notFound('Group');
 
-  if (confirmName !== undefined && confirmName !== group.name) {
+  if (confirmName !== undefined && confirmName.trim() !== group.name.trim()) {
     throw unprocessable(
       `Confirmation name does not match SHG name "${group.name}"`,
       'CONFIRMATION_MISMATCH',
     );
   }
 
-  // Delete child records in topological order to respect `onDelete: 'restrict'` FKs
-  await tx.delete(ledgerEntries).where(eq(ledgerEntries.groupId, groupId));
-  await tx.delete(repayments).where(eq(repayments.groupId, groupId));
-  await tx.delete(loans).where(eq(loans.groupId, groupId));
+  const [memberRows, shapeRows, loanRows, repaymentRows, depositRows] = await Promise.all([
+    tx.select({ id: members.id }).from(members).where(eq(members.groupId, groupId)),
+    tx.select({ id: loanShapes.id }).from(loanShapes).where(eq(loanShapes.groupId, groupId)),
+    tx.select({ id: loans.id }).from(loans).where(eq(loans.groupId, groupId)),
+    tx.select({ id: repayments.id }).from(repayments).where(eq(repayments.groupId, groupId)),
+    tx.select({ id: deposits.id }).from(deposits).where(eq(deposits.groupId, groupId)),
+  ]);
+
+  const memberIds = memberRows.map((m) => m.id);
+  const shapeIds = shapeRows.map((s) => s.id);
+  const loanIds = loanRows.map((l) => l.id);
+  const repaymentIds = repaymentRows.map((r) => r.id);
+  const depositIds = depositRows.map((d) => d.id);
+
+  // 1. Delete grandchild stamp/item rows first so `onDelete: 'restrict'` on shapeId / memberId never fails
+  const repStampConds = [];
+  if (repaymentIds.length > 0) repStampConds.push(inArray(repaymentStamps.repaymentId, repaymentIds));
+  if (shapeIds.length > 0) repStampConds.push(inArray(repaymentStamps.shapeId, shapeIds));
+  if (repStampConds.length > 0) {
+    await tx.delete(repaymentStamps).where(or(...repStampConds));
+  }
+
+  const loanStampConds = [];
+  if (loanIds.length > 0) loanStampConds.push(inArray(loanStamps.loanId, loanIds));
+  if (shapeIds.length > 0) loanStampConds.push(inArray(loanStamps.shapeId, shapeIds));
+  if (loanStampConds.length > 0) {
+    await tx.delete(loanStamps).where(or(...loanStampConds));
+  }
+
+  const depItemConds = [];
+  if (depositIds.length > 0) depItemConds.push(inArray(depositItems.depositId, depositIds));
+  if (memberIds.length > 0) depItemConds.push(inArray(depositItems.memberId, memberIds));
+  if (depItemConds.length > 0) {
+    await tx.delete(depositItems).where(or(...depItemConds));
+  }
+
+  // 2. Delete ledger and primary financial rows in topological order
+  const ledgerConds: SQL[] = [eq(ledgerEntries.groupId, groupId)];
+  if (memberIds.length > 0) ledgerConds.push(inArray(ledgerEntries.memberId, memberIds));
+  await tx.delete(ledgerEntries).where(or(...ledgerConds));
+
+  const repaymentConds: SQL[] = [eq(repayments.groupId, groupId)];
+  if (memberIds.length > 0) repaymentConds.push(inArray(repayments.memberId, memberIds));
+  if (loanIds.length > 0) repaymentConds.push(inArray(repayments.loanId, loanIds));
+  await tx.delete(repayments).where(or(...repaymentConds));
+
+  const loanConds: SQL[] = [eq(loans.groupId, groupId)];
+  if (memberIds.length > 0) loanConds.push(inArray(loans.memberId, memberIds));
+  await tx.delete(loans).where(or(...loanConds));
+
   await tx.delete(deposits).where(eq(deposits.groupId, groupId));
-  await tx.delete(memberCycle).where(eq(memberCycle.groupId, groupId));
+
+  // 3. Delete cycle & member hierarchy rows
+  const mcConds: SQL[] = [eq(memberCycle.groupId, groupId)];
+  if (memberIds.length > 0) mcConds.push(inArray(memberCycle.memberId, memberIds));
+  await tx.delete(memberCycle).where(or(...mcConds));
+
   await tx.delete(members).where(eq(members.groupId, groupId));
   await tx.delete(loanShapes).where(eq(loanShapes.groupId, groupId));
   await tx.delete(cycles).where(eq(cycles.groupId, groupId));
-  await tx.delete(users).where(eq(users.groupId, groupId));
 
-  // Scrub deleted groupId from any DO users' assignedGroupIds
-  const doUsers = await tx
-    .select({ id: users.id, assignedGroupIds: users.assignedGroupIds })
+  // 4. Delete SHG-scoped accounts (shg/operator) while preserving DO / admin / viewer accounts
+  await tx
+    .delete(users)
+    .where(and(eq(users.groupId, groupId), inArray(users.role, ['operator', 'shg'])));
+
+  // 5. Scrub deleted groupId from DO & remaining users' `groupId` and `assignedGroupIds`
+  const affectedUsers = await tx
+    .select({
+      id: users.id,
+      role: users.role,
+      groupId: users.groupId,
+      assignedGroupIds: users.assignedGroupIds,
+    })
     .from(users)
-    .where(sql`${groupId} = ANY(${users.assignedGroupIds})`);
-  for (const u of doUsers) {
+    .where(or(eq(users.groupId, groupId), sql`${groupId}::text = ANY(${users.assignedGroupIds})`));
+
+  for (const u of affectedUsers) {
     const nextIds = (u.assignedGroupIds || []).filter((id) => id !== groupId);
-    await tx.update(users).set({ assignedGroupIds: nextIds }).where(eq(users.id, u.id));
+    const nextGroupId = u.role === 'do' ? (nextIds.length === 1 ? nextIds[0] : null) : null;
+    await tx
+      .update(users)
+      .set({
+        assignedGroupIds: nextIds,
+        groupId: nextGroupId,
+      })
+      .where(eq(users.id, u.id));
   }
 
+  // 6. Delete the SHG itself
   await tx.delete(groups).where(eq(groups.id, groupId));
 
   return { deleted: true, id: groupId, name: group.name };

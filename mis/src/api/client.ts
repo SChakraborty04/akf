@@ -303,24 +303,30 @@ class ApiClient {
   }
 
   async createGroup(input: any) {
-    return this.request('/master/shg', {
+    const res = await this.request('/master/shg', {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    this.clearCachedBootstrap();
+    return res;
   }
 
   async updateGroup(id: string, patch: any): Promise<any> {
-    return this.request<any>(`/master/shg/${id}`, {
+    const res = await this.request<any>(`/master/shg/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+    this.clearCachedBootstrap();
+    return res;
   }
 
   async deleteGroup(id: string, confirmName: string): Promise<{ deleted: boolean; id: string; name: string }> {
-    return this.request<{ deleted: boolean; id: string; name: string }>(`/master/shg/${id}`, {
+    const res = await this.request<{ deleted: boolean; id: string; name: string }>(`/master/shg/${id}`, {
       method: 'DELETE',
       body: JSON.stringify({ confirmName }),
     });
+    this.clearCachedBootstrap();
+    return res;
   }
 
   // Master Locations

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
-import { cycles, memberCycle } from '../src/db/schema';
+import { cycles, loans, memberCycle } from '../src/db/schema';
 import { todayInTimezone } from '../src/lib/dates';
 import { createTestApp, PASSWORD } from './helpers';
 
@@ -1269,6 +1269,454 @@ describe('Admin MIS API Routes', () => {
     });
     expect(blockedDep.status).toBe(422);
     expect(blockedDep.json.error.code).toBe('DEPOSITS_PAUSED_CYCLE_END');
+  });
+
+  test('MIS SHG creation provisions shg role + cycle endDate and SHG deletion preserves DO users and handles split repayments', async () => {
+    const { db, request, base } = await createTestApp();
+    const loginRes = await request('/admin/auth/login', {
+      method: 'POST',
+      json: { username: 'admin', password: PASSWORD },
+    });
+    const adminToken = loginRes.json.data.accessToken;
+
+    // 1. Create SHG using aligned MIS structure (durationWeeks, endDate, canonical shg role)
+    const createRes = await request('/admin/master/shg', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        name: '  Naya Savera SHG  ',
+        hindiName: 'नया सवेरा समूह',
+        state: 'Bihar',
+        district: 'Vaishali',
+        block: 'Rajapakar',
+        panchayat: 'Berai',
+        village: 'Damodarpur',
+        tola: 'Paswan Tola',
+        address: 'Ward No. 5',
+        stampValue: 50,
+        maxStampsPerMember: 5,
+        meetingDay: 'Wednesday',
+        cycleNo: 2,
+        startDate: '2026-04-01',
+        endDate: '2027-03-30',
+        durationWeeks: 52,
+        operator: {
+          username: 'nayasavera_shg',
+          password: 'password123',
+          fullName: 'Naya Savera Secretary',
+          role: 'shg',
+        },
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const createdGroup = createRes.json.data.group;
+    expect(createdGroup.name).toBe('Naya Savera SHG');
+    expect(createdGroup.tola).toBe('Paswan Tola');
+    expect(createdGroup.address).toBe('Ward No. 5');
+    expect(createRes.json.data.cycle.cycleNo).toBe(2);
+    expect(createRes.json.data.cycle.endDate).toBe('2027-03-30');
+    expect(createRes.json.data.cycle.durationWeeks).toBe(52);
+    expect(createRes.json.data.operator.role).toBe('shg');
+
+    // 2. Enroll a member and assign DOs (one single-SHG DO and one multi-SHG DO)
+    const memRes = await request(`/admin/master/shg/${createdGroup.id}/members`, {
+      method: 'POST',
+      token: adminToken,
+      json: { hhNo: 'HH-501', name: 'Meera Devi' },
+    });
+    expect(memRes.status).toBe(201);
+    const memberId = memRes.json.data.id;
+
+    const singleDoRes = await request('/admin/master/users', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        username: 'single_do_del_test',
+        password: 'password123',
+        fullName: 'Single Group DO',
+        role: 'do',
+        groupId: createdGroup.id,
+        assignedGroupIds: [createdGroup.id],
+      },
+    });
+    expect(singleDoRes.status).toBe(201);
+    const singleDoId = singleDoRes.json.data.id;
+
+    const multiDoRes = await request('/admin/master/users', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        username: 'multi_do_del_test',
+        password: 'password123',
+        fullName: 'Multi Group DO',
+        role: 'do',
+        assignedGroupIds: [base.groupId, createdGroup.id],
+      },
+    });
+    expect(multiDoRes.status).toBe(201);
+    const multiDoId = multiDoRes.json.data.id;
+
+    // 3. Log in as new `shg` user and record deposit, loan, and principal-only (loanId = null) split repayment
+    const shgLoginRes = await request('/v1/auth/login', {
+      method: 'POST',
+      json: { username: 'nayasavera_shg', password: 'password123' },
+    });
+    expect(shgLoginRes.status).toBe(200);
+    expect(shgLoginRes.json.data.user.role).toBe('shg');
+    const shgToken = shgLoginRes.json.data.accessToken;
+
+    const depRes = await request('/v1/deposits', {
+      method: 'POST',
+      token: shgToken,
+      json: { date: '2026-04-08', items: [{ memberId, stamps: 4 }] },
+    });
+    expect(depRes.status).toBe(201);
+
+    const loanRes = await request('/v1/loans', {
+      method: 'POST',
+      token: shgToken,
+      json: { memberId, date: '2026-04-08', stamps: [{ shape: 'circle' }] },
+    });
+    expect(loanRes.status).toBe(201);
+
+    // Seed accrued interest_outstanding on member_cycle and perform split repayment with principalAmounts
+    await db
+      .update(memberCycle)
+      .set({ interestOutstanding: 40, totalOutstanding: 1040 })
+      .where(and(eq(memberCycle.groupId, createdGroup.id), eq(memberCycle.memberId, memberId)));
+
+    const repRes = await request('/v1/repayments', {
+      method: 'POST',
+      token: shgToken,
+      json: {
+        memberId,
+        date: '2026-04-15',
+        stamps: [{ shape: 'circle' }],
+        principalAmounts: [500],
+      },
+    });
+    expect(repRes.status).toBe(201);
+
+    // 4. Delete SHG cleanly (with trimmed confirmName)
+    const delRes = await request(`/admin/master/shg/${createdGroup.id}`, {
+      method: 'DELETE',
+      token: adminToken,
+      json: { confirmName: '  Naya Savera SHG  ' },
+    });
+    expect(delRes.status).toBe(200);
+    expect(delRes.json.data.deleted).toBe(true);
+
+    // Group and its `shg` user must be removed
+    const grpCheck = await request(`/admin/groups/${createdGroup.id}`, { token: adminToken });
+    expect(grpCheck.status).toBe(404);
+
+    const usersRes = await request('/admin/master/users', { token: adminToken });
+    const allUsers = usersRes.json.data as any[];
+    expect(allUsers.some((u) => u.username === 'nayasavera_shg')).toBe(false);
+
+    // Both DO accounts MUST remain intact with scrubbed group assignments
+    const singleDoAfter = allUsers.find((u) => u.id === singleDoId);
+    expect(singleDoAfter).toBeDefined();
+    expect(singleDoAfter.groupId).toBeNull();
+    expect(singleDoAfter.assignedGroupIds).toEqual([]);
+
+    const multiDoAfter = allUsers.find((u) => u.id === multiDoId);
+    expect(multiDoAfter).toBeDefined();
+    expect(multiDoAfter.assignedGroupIds).toEqual([base.groupId]);
+    expect(multiDoAfter.groupId).toBe(base.groupId);
+  });
+
+  test('rejecting pending loan or split repayment reverts cycles, member_cycle, loan status, ledger, and is idempotent', async () => {
+    const { db, request, base, token } = await createTestApp();
+    const opToken = await token();
+    const m1 = base.memberIdByHh['HH-101'];
+
+    const loginRes = await request('/admin/auth/login', {
+      method: 'POST',
+      json: { username: 'admin', password: PASSWORD },
+    });
+    const adminToken = loginRes.json.data.accessToken;
+
+    // 1. Auto-approved deposit (+₹200)
+    const depRes = await request('/v1/deposits', {
+      method: 'POST',
+      token: opToken,
+      json: { date: '2026-04-06', items: [{ memberId: m1, stamps: 4 }] },
+    });
+    expect(depRes.status).toBe(201);
+
+    // 2. Pending loan (circle = ₹1000) -> updates cycles & member_cycle immediately
+    const loanRes = await request('/v1/loans', {
+      method: 'POST',
+      token: opToken,
+      json: { memberId: m1, date: '2026-04-06', stamps: [{ shape: 'circle' }] },
+    });
+    expect(loanRes.status).toBe(201);
+    const loanId = loanRes.json.data.id;
+
+    const grpInit = await request('/v1/group', { token: opToken });
+    const cycleId = grpInit.json.data.cycle.id;
+    expect(grpInit.json.data.cycle.totalLoan).toBe(1000);
+    expect(grpInit.json.data.cycle.totalOutstanding).toBe(1000);
+    expect(grpInit.json.data.cycle.currentBalance).toBe(-800);
+
+    // 3. Seed accrued interest (30) + member_cycle split full-payoff repayment (loanId = null, Int: 30, Prin: 1000)
+    await db
+      .update(memberCycle)
+      .set({ interestOutstanding: 30, totalOutstanding: 1030 })
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+
+    const repRes = await request('/v1/repayments', {
+      method: 'POST',
+      token: opToken,
+      json: {
+        memberId: m1,
+        date: '2026-04-13',
+        stamps: [{ shape: 'circle' }, { shape: 'pentagon' }], // 20 + 10 = 30
+        principalAmounts: [1000],
+      },
+    });
+    expect(repRes.status).toBe(201);
+    const repId = repRes.json.data.id;
+
+    // Loan should be marked 'paid' and cycle/member_cycle outstanding reduced to 0
+    const [paidLoanRow] = await db.select().from(loans).where(eq(loans.id, loanId));
+    expect(paidLoanRow.status).toBe('paid');
+
+    const [cycAfterRep] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycAfterRep.totalOutstanding).toBe(0);
+    expect(cycAfterRep.totalRepaymentsPrincipal).toBe(1000);
+    expect(cycAfterRep.totalRepaymentsInterest).toBe(30);
+    expect(cycAfterRep.currentBalance).toBe(230);
+
+    const [mcAfterRep] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+    expect(mcAfterRep.interestOutstanding).toBe(0);
+    expect(mcAfterRep.totalOutstanding).toBe(0);
+
+    // 4. Reject repayment -> reverts cycles, member_cycle, reopens loan to 'active', hides from ledger/PWA
+    const rejectRep = await request('/admin/finance/approve', {
+      method: 'POST',
+      token: adminToken,
+      json: { type: 'repayment', id: repId, action: 'reject' },
+    });
+    expect(rejectRep.status).toBe(200);
+    expect(rejectRep.json.data.status).toBe('rejected');
+
+    // Re-rejecting the same repayment is idempotent (no double reversal)
+    const rejectRepAgain = await request('/admin/finance/approve', {
+      method: 'POST',
+      token: adminToken,
+      json: { type: 'repayment', id: repId, action: 'reject' },
+    });
+    expect(rejectRepAgain.status).toBe(200);
+
+    const [cycAfterRejectRep] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycAfterRejectRep.totalRepaymentsPrincipal).toBe(0);
+    expect(cycAfterRejectRep.totalRepaymentsInterest).toBe(0);
+    expect(cycAfterRejectRep.totalOutstanding).toBe(1000);
+    expect(cycAfterRejectRep.currentBalance).toBe(-800);
+
+    const [mcAfterRejectRep] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+    expect(mcAfterRejectRep.totalRepaymentsPrincipal).toBe(0);
+    expect(mcAfterRejectRep.totalRepaymentsInterest).toBe(0);
+    expect(mcAfterRejectRep.interestOutstanding).toBe(30);
+    expect(mcAfterRejectRep.totalOutstanding).toBe(1030);
+
+    const [reopenedLoanRow] = await db.select().from(loans).where(eq(loans.id, loanId));
+    expect(reopenedLoanRow.status).toBe('active');
+    expect(reopenedLoanRow.closedOn).toBeNull();
+
+    const pwaRepsAfterReject = await request('/v1/repayments', { token: opToken });
+    expect((pwaRepsAfterReject.json.data as any[]).some((r: any) => r.id === repId)).toBe(false);
+
+    // Clear accrued DB interest back to 0 before rejecting the principal-only loan baseline check
+    await db
+      .update(memberCycle)
+      .set({ interestOutstanding: 0, totalOutstanding: 1000 })
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+
+    // 5. Reject loan -> reverts cycles & member_cycle back to deposit-only baseline (200)
+    const rejectLoan = await request('/admin/finance/approve', {
+      method: 'POST',
+      token: adminToken,
+      json: { type: 'loan', id: loanId, action: 'reject' },
+    });
+    expect(rejectLoan.status).toBe(200);
+    expect(rejectLoan.json.data.status).toBe('rejected');
+
+    // Idempotent second call
+    await request('/admin/finance/approve', {
+      method: 'POST',
+      token: adminToken,
+      json: { type: 'loan', id: loanId, action: 'reject' },
+    });
+
+    const [cycAfterRejectLoan] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycAfterRejectLoan.totalDeposit).toBe(200);
+    expect(cycAfterRejectLoan.totalNumberOfLoans).toBe(0);
+    expect(cycAfterRejectLoan.totalLoan).toBe(0);
+    expect(cycAfterRejectLoan.totalOutstanding).toBe(0);
+    expect(cycAfterRejectLoan.currentBalance).toBe(200);
+
+    const [mcAfterRejectLoan] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+    expect(mcAfterRejectLoan.totalDeposit).toBe(200);
+    expect(mcAfterRejectLoan.totalNumberOfLoans).toBe(0);
+    expect(mcAfterRejectLoan.totalLoan).toBe(0);
+    expect(mcAfterRejectLoan.totalOutstanding).toBe(0);
+
+    // Rejected loan & repayment must be excluded from PWA /v1/loans, /v1/ledger and MIS /admin/finance/ledger
+    const pwaLoansAfter = await request('/v1/loans', { token: opToken });
+    expect((pwaLoansAfter.json.data as any[]).some((l: any) => l.id === loanId)).toBe(false);
+
+    const pwaLedger = await request('/v1/ledger', { token: opToken });
+    expect((pwaLedger.json.data as any[]).some((e: any) => e.loanId === loanId || e.repaymentId === repId)).toBe(false);
+    expect(pwaLedger.json.totals.credit).toBe(200);
+    expect(pwaLedger.json.totals.debit).toBe(0);
+
+    const misLedger = await request(`/admin/finance/ledger?groupId=${base.groupId}`, { token: adminToken });
+    expect(misLedger.status).toBe(200);
+    expect(misLedger.json.data.summary.totalCredit).toBe(200);
+    expect(misLedger.json.data.summary.totalDebit).toBe(0);
+    expect(misLedger.json.data.summary.totalEntries).toBe(1);
+  });
+
+  test('approve-member and approve-week reject revert same-week loans & repayments cleanly while keeping auto-approved deposits intact', async () => {
+    const { db, request, base, token } = await createTestApp();
+    const opToken = await token();
+    const m1 = base.memberIdByHh['HH-101'];
+    const m2 = base.memberIdByHh['HH-102'];
+
+    const loginRes = await request('/admin/auth/login', {
+      method: 'POST',
+      json: { username: 'admin', password: PASSWORD },
+    });
+    const adminToken = loginRes.json.data.accessToken;
+
+    const grpInit = await request('/v1/group', { token: opToken });
+    const cycleId = grpInit.json.data.cycle.id;
+
+    // Week 1: auto-approved deposits + pending loan & full linked repayment for m1 in the same week
+    const depRes = await request('/v1/deposits', {
+      method: 'POST',
+      token: opToken,
+      json: {
+        date: '2026-04-06',
+        items: [
+          { memberId: m1, stamps: 4 },
+          { memberId: m2, stamps: 2 },
+        ],
+      },
+    });
+    expect(depRes.status).toBe(201);
+
+    const loanRes = await request('/v1/loans', {
+      method: 'POST',
+      token: opToken,
+      json: { memberId: m1, date: '2026-04-07', stamps: [{ shape: 'circle' }] },
+    });
+    expect(loanRes.status).toBe(201);
+    const loanId = loanRes.json.data.id;
+
+    // Linked full repayment of ₹1000 in the SAME week -> closes loan 'paid' & reduces outstanding to 0
+    const repRes = await request('/v1/repayments', {
+      method: 'POST',
+      token: opToken,
+      json: {
+        loanId,
+        date: '2026-04-08',
+        stamps: [],
+        principalAmounts: [1000],
+      },
+    });
+    expect(repRes.status).toBe(201);
+
+    // Reject m1 via approve-member -> must preserve m1's auto-approved deposit (200) and revert BOTH loan & repayment to 0
+    const rejectMember = await request('/admin/finance/approve-member', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        groupId: base.groupId,
+        weekDate: '2026-04-06',
+        memberId: m1,
+        action: 'reject',
+      },
+    });
+    expect(rejectMember.status).toBe(200);
+
+    const [cycAfterMemberReject] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycAfterMemberReject.totalDeposit).toBe(300);
+    expect(cycAfterMemberReject.totalStamps).toBe(6);
+    expect(cycAfterMemberReject.totalNumberOfLoans).toBe(0);
+    expect(cycAfterMemberReject.totalLoan).toBe(0);
+    expect(cycAfterMemberReject.totalOutstanding).toBe(0);
+    expect(cycAfterMemberReject.totalRepaymentsPrincipal).toBe(0);
+    expect(cycAfterMemberReject.currentBalance).toBe(300);
+
+    const [mcAfterMemberReject] = await db
+      .select()
+      .from(memberCycle)
+      .where(and(eq(memberCycle.cycleId, cycleId), eq(memberCycle.memberId, m1)));
+    expect(mcAfterMemberReject.totalDeposit).toBe(200);
+    expect(mcAfterMemberReject.totalNumberOfLoans).toBe(0);
+    expect(mcAfterMemberReject.totalLoan).toBe(0);
+    expect(mcAfterMemberReject.totalOutstanding).toBe(0);
+    expect(mcAfterMemberReject.totalRepaymentsPrincipal).toBe(0);
+
+    // Week 2: pending loan & partial repayment for m2 + auto-approved deposit -> approve-week reject
+    await request('/v1/deposits', {
+      method: 'POST',
+      token: opToken,
+      json: { date: '2026-04-13', items: [{ memberId: m2, stamps: 2 }] },
+    });
+    const w2Loan = await request('/v1/loans', {
+      method: 'POST',
+      token: opToken,
+      json: { memberId: m2, date: '2026-04-14', stamps: [{ shape: 'pentagon' }] }, // 500
+    });
+    await request('/v1/repayments', {
+      method: 'POST',
+      token: opToken,
+      json: { loanId: w2Loan.json.data.id, date: '2026-04-15', stamps: [], principalAmounts: [200] },
+    });
+
+    const rejectWeek = await request('/admin/finance/approve-week', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        groupId: base.groupId,
+        weekDate: '2026-04-13',
+        action: 'reject',
+      },
+    });
+    expect(rejectWeek.status).toBe(200);
+
+    const [cycAfterWeekReject] = await db.select().from(cycles).where(eq(cycles.id, cycleId));
+    expect(cycAfterWeekReject.totalDeposit).toBe(400);
+    expect(cycAfterWeekReject.totalStamps).toBe(8);
+    expect(cycAfterWeekReject.totalNumberOfLoans).toBe(0);
+    expect(cycAfterWeekReject.totalLoan).toBe(0);
+    expect(cycAfterWeekReject.totalOutstanding).toBe(0);
+    expect(cycAfterWeekReject.totalRepaymentsPrincipal).toBe(0);
+    expect(cycAfterWeekReject.currentBalance).toBe(400);
+
+    const weeklyRes = await request(`/admin/finance/weekly/${base.groupId}`, { token: adminToken });
+    expect(weeklyRes.status).toBe(200);
+    expect(weeklyRes.json.data.currentBoxAmount).toBe(400);
+    expect(weeklyRes.json.data.currentOutstandingAmount).toBe(0);
+    const w1Row = weeklyRes.json.data.weeks.find((w: any) => w.date === '2026-04-06');
+    const w1M1 = w1Row.members.find((m: any) => m.memberId === m1);
+    expect(w1M1.approvalStatus).toBe('approved');
+    expect(w1M1.rejectedLoanAmount).toBe(1000);
+    expect(w1M1.rejectedRepaymentAmount).toBe(1000);
   });
 });
 

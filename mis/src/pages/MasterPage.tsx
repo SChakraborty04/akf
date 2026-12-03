@@ -10,12 +10,15 @@ import {
   FileSpreadsheet,
   Download,
   CheckCircle2,
+  AlertCircle,
   AlertTriangle,
+  Calendar,
   Lock,
   Unlock,
   KeyRound,
   Eye,
   EyeOff,
+  Loader2,
   RefreshCw,
   X,
   HelpCircle,
@@ -81,7 +84,14 @@ function calculateCycleWeekFromStartDate(startDateYmd: string) {
   return { weekNumber: Math.floor(diffDays / 7) + 1, isPreCycle: false, week1Monday };
 }
 
-export const MasterPage: React.FC = () => {
+interface MasterPageProps {
+  onRefresh?: () => void | Promise<void>;
+  onGroupDeleted?: (deletedId: string) => void;
+}
+
+export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDeleted }) => {
+  const currentUser = api.getUser();
+  const isAdmin = currentUser?.role === 'admin' || currentUser?.role === 'super_admin';
   const [activeTab, setActiveTab] = useState<'shg' | 'members' | 'excel' | 'users' | 'locations'>('shg');
   const [shgs, setShgs] = useState<SHGGroup[]>([]);
   const [users, setUsers] = useState<MISUser[]>([]);
@@ -92,6 +102,13 @@ export const MasterPage: React.FC = () => {
   const [savingShgLocation, setSavingShgLocation] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [defaultRules, setDefaultRules] = useState({ stampValue: 50, maxStampsPerMember: 5 });
+
+  // Delete SHG Verification Modal State (for Registered SHGs list in SHG Master tab)
+  const [deleteShgTarget, setDeleteShgTarget] = useState<SHGGroup | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState<string>('');
+  const [isDeletingShg, setIsDeletingShg] = useState<boolean>(false);
+  const [deleteShgError, setDeleteShgError] = useState<string | null>(null);
 
   // Master Location Filter & Modal State
   const [locationSearch, setLocationSearch] = useState('');
@@ -186,10 +203,9 @@ export const MasterPage: React.FC = () => {
     address: '',
     stampValue: 50,
     maxStampsPerMember: 5,
-    monthlyInterestRate: '0.0200',
-    repaymentStampRate: '0.0200',
     meetingDay: getWeekdayNameFromYMD(initialStartDate),
     cycleNo: 1,
+    durationWeeks: 52,
     startDate: initialStartDate,
     operatorUsername: '',
     operatorPassword: '',
@@ -301,17 +317,28 @@ export const MasterPage: React.FC = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [shgList, userList, locs, masterLocs] = await Promise.all([
+      const [shgList, userList, locs, masterLocs, settingsData] = await Promise.all([
         api.getGroups(),
         api.getUsers(),
         api.getLocations(),
         api.getMasterLocations(),
+        api.getSettings().catch(() => null),
       ]);
       setShgs(shgList);
       setUsers(userList);
       setLocations(locs);
       setMasterLocations(masterLocs);
-      if (shgList.length > 0 && !selectedShgId) {
+      if (settingsData?.validationRules) {
+        const nextStamp = Number(settingsData.validationRules.defaultStampValue) || 50;
+        const nextMaxStamps = Number(settingsData.validationRules.maxStampsPerMeeting) || 5;
+        setDefaultRules({ stampValue: nextStamp, maxStampsPerMember: nextMaxStamps });
+        setShgForm((prev) =>
+          prev.name.trim() === ''
+            ? { ...prev, stampValue: nextStamp, maxStampsPerMember: nextMaxStamps }
+            : prev,
+        );
+      }
+      if (shgList.length > 0 && (!selectedShgId || !shgList.some((g) => g.id === selectedShgId))) {
         setSelectedShgId(shgList[0].id);
         setExcelTargetShgId(shgList[0].id);
       }
@@ -366,13 +393,21 @@ export const MasterPage: React.FC = () => {
       showNotification('error', 'Please choose a valid Cycle Start Date.');
       return;
     }
+    const parsedDurationWeeks = Math.round(Number(shgForm.durationWeeks) || 52);
+    if (parsedDurationWeeks < 1 || parsedDurationWeeks > 104) {
+      showNotification('error', 'Cycle Duration must be between 1 and 104 weeks.');
+      return;
+    }
     if (provisionOperatorWithShg && (!shgForm.operatorUsername.trim() || !shgForm.operatorPassword.trim())) {
-      showNotification('error', 'Operator Username and Initial Password are required when provisioning an operator.');
+      showNotification('error', 'SHG Username and Initial Password are required when provisioning a PWA login.');
       return;
     }
 
     const derivedMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
     const parsedCycleNo = Math.max(1, Math.round(Number(shgForm.cycleNo) || 1));
+    const derivedEndDate = addDaysYMD(shgForm.startDate, parsedDurationWeeks * 7 - 1);
+    const parsedStampValue = Math.max(1, Math.round(Number(shgForm.stampValue) || defaultRules.stampValue));
+    const parsedMaxStamps = Math.max(1, Math.round(Number(shgForm.maxStampsPerMember) || defaultRules.maxStampsPerMember));
 
     try {
       setLoading(true);
@@ -386,14 +421,13 @@ export const MasterPage: React.FC = () => {
         village: shgForm.village.trim(),
         tola: shgForm.tola?.trim() || undefined,
         address: shgForm.address?.trim() || undefined,
-        stampValue: Number(shgForm.stampValue),
-        maxStampsPerMember: Number(shgForm.maxStampsPerMember),
-        monthlyInterestRate: shgForm.monthlyInterestRate,
-        repaymentStampRate: shgForm.repaymentStampRate,
+        stampValue: parsedStampValue,
+        maxStampsPerMember: parsedMaxStamps,
         meetingDay: derivedMeetingDay,
-        approvalRequired: true,
         cycleNo: parsedCycleNo,
         startDate: shgForm.startDate,
+        endDate: derivedEndDate,
+        durationWeeks: parsedDurationWeeks,
         group: {
           name: shgForm.name.trim(),
           hindiName: shgForm.hindiName?.trim() || undefined,
@@ -404,36 +438,45 @@ export const MasterPage: React.FC = () => {
           village: shgForm.village.trim(),
           tola: shgForm.tola?.trim() || undefined,
           address: shgForm.address?.trim() || undefined,
-          stampValue: Number(shgForm.stampValue),
-          maxStampsPerMember: Number(shgForm.maxStampsPerMember),
-          monthlyInterestRate: shgForm.monthlyInterestRate,
-          repaymentStampRate: shgForm.repaymentStampRate,
+          stampValue: parsedStampValue,
+          maxStampsPerMember: parsedMaxStamps,
           meetingDay: derivedMeetingDay,
-          approvalRequired: true,
         },
         cycle: {
           cycleNo: parsedCycleNo,
           startDate: shgForm.startDate,
+          endDate: derivedEndDate,
+          durationWeeks: parsedDurationWeeks,
         },
       };
 
       if (provisionOperatorWithShg && shgForm.operatorUsername.trim() && shgForm.operatorPassword.trim()) {
-        payload.operatorUsername = shgForm.operatorUsername.trim().toLowerCase();
+        const cleanUsername = shgForm.operatorUsername.trim().toLowerCase();
+        const cleanFullName = shgForm.operatorFullName?.trim() || `${shgForm.name.trim()} User`;
+        payload.operatorUsername = cleanUsername;
         payload.operatorPassword = shgForm.operatorPassword;
-        payload.operatorFullName = shgForm.operatorFullName?.trim() || `${shgForm.name.trim()} Operator`;
+        payload.operatorFullName = cleanFullName;
+        payload.operatorRole = 'shg';
         payload.operator = {
-          username: shgForm.operatorUsername.trim().toLowerCase(),
+          username: cleanUsername,
           password: shgForm.operatorPassword,
-          fullName: shgForm.operatorFullName?.trim() || `${shgForm.name.trim()} Operator`,
+          fullName: cleanFullName,
+          role: 'shg',
         };
       }
 
       await api.createGroup(payload);
 
       if (provisionOperatorWithShg && shgForm.operatorUsername.trim()) {
-        showNotification('success', `SHG "${shgForm.name.trim()}" created successfully with operator @${shgForm.operatorUsername.trim().toLowerCase()}.`);
+        showNotification(
+          'success',
+          `SHG "${shgForm.name.trim()}" (Cycle ${parsedCycleNo}) created with SHG PWA user @${shgForm.operatorUsername.trim().toLowerCase()}.`,
+        );
       } else {
-        showNotification('success', `SHG "${shgForm.name.trim()}" created successfully. You can now enroll members and assign an operator.`);
+        showNotification(
+          'success',
+          `SHG "${shgForm.name.trim()}" (Cycle ${parsedCycleNo}) created successfully. You can now enroll members and assign SHG PWA access.`,
+        );
       }
 
       // reset form
@@ -448,19 +491,19 @@ export const MasterPage: React.FC = () => {
         village: '',
         tola: '',
         address: '',
-        stampValue: 50,
-        maxStampsPerMember: 5,
-        monthlyInterestRate: '0.0200',
-        repaymentStampRate: '0.0200',
+        stampValue: defaultRules.stampValue,
+        maxStampsPerMember: defaultRules.maxStampsPerMember,
         meetingDay: getWeekdayNameFromYMD(resetDate),
         cycleNo: 1,
+        durationWeeks: 52,
         startDate: resetDate,
         operatorUsername: '',
         operatorPassword: '',
         operatorFullName: '',
       });
       setProvisionOperatorWithShg(false);
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to create SHG.');
     } finally {
@@ -503,13 +546,13 @@ export const MasterPage: React.FC = () => {
           username: memberForm.operatorUsername.trim().toLowerCase(),
           password: memberForm.operatorPassword,
           fullName: `${memberForm.name.trim()} (${memberForm.hhNo.trim()})`,
-          role: 'operator',
+          role: 'shg',
           groupId: selectedShgId,
           assignedGroupIds: [selectedShgId],
         });
         showNotification(
           'success',
-          `Member "${memberForm.name}" enrolled and assigned as Operator (@${memberForm.operatorUsername.trim().toLowerCase()}).`
+          `Member "${memberForm.name}" enrolled and assigned SHG PWA access (@${memberForm.operatorUsername.trim().toLowerCase()}).`
         );
       } else {
         showNotification('success', `Member "${memberForm.name}" enrolled into SHG.`);
@@ -528,7 +571,8 @@ export const MasterPage: React.FC = () => {
         operatorPassword: 'Pass@123',
       });
       loadGroupMembers(selectedShgId);
-      loadData(); // update member counts
+      await loadData(); // update member counts
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to add member.');
     } finally {
@@ -567,14 +611,14 @@ export const MasterPage: React.FC = () => {
         username: assignOperatorModal.username.trim().toLowerCase(),
         password: assignOperatorModal.password,
         fullName: assignOperatorModal.fullName.trim() || assignOperatorModal.member.name,
-        role: 'operator',
+        role: 'shg',
         groupId: selectedShgId,
         assignedGroupIds: [selectedShgId],
       });
 
       showNotification(
         'success',
-        `Member "${assignOperatorModal.member.name}" successfully assigned as Operator (@${assignOperatorModal.username.trim().toLowerCase()})!`
+        `Member "${assignOperatorModal.member.name}" successfully assigned SHG PWA access (@${assignOperatorModal.username.trim().toLowerCase()})!`
       );
       setAssignOperatorModal({
         isOpen: false,
@@ -585,7 +629,8 @@ export const MasterPage: React.FC = () => {
         loading: false,
       });
       loadGroupMembers(selectedShgId);
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to assign operator account.');
       setAssignOperatorModal((prev) => ({ ...prev, loading: false }));
@@ -640,10 +685,11 @@ export const MasterPage: React.FC = () => {
     try {
       setUploadingExcel(true);
       const res: any = await api.bulkUploadMembers(excelTargetShgId, excelData);
-      showNotification('success', `Bulk import complete: ${res?.insertedCount || excelData.length} members added.`);
+      showNotification('success', `Bulk import complete: ${res?.imported ?? res?.insertedCount ?? excelData.length} members added.`);
       setExcelData([]);
       setExcelFileName('');
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Bulk upload failed.');
     } finally {
@@ -925,6 +971,10 @@ export const MasterPage: React.FC = () => {
 
   const derivedShgMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
   const shgCycleWeekPreview = calculateCycleWeekFromStartDate(shgForm.startDate);
+  const derivedShgCycleEndDate =
+    shgForm.startDate && /^\d{4}-\d{2}-\d{2}$/.test(shgForm.startDate)
+      ? addDaysYMD(shgForm.startDate, Math.max(1, Math.min(104, Math.round(Number(shgForm.durationWeeks) || 52))) * 7 - 1)
+      : '';
 
   const editShgDistrictOptions = getCascadeDistricts(editShgModal.state);
   const editShgBlockOptions = getCascadeBlocks(editShgModal.state, editShgModal.district);
@@ -1429,7 +1479,8 @@ export const MasterPage: React.FC = () => {
       }
       setShowLocationModal(false);
       setEditingLocation(null);
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to save location.');
     } finally {
@@ -1448,7 +1499,8 @@ export const MasterPage: React.FC = () => {
       } else {
         showNotification('success', `Location "${loc.village}" deleted.`);
       }
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to delete location.');
     }
@@ -1458,7 +1510,8 @@ export const MasterPage: React.FC = () => {
     try {
       await api.updateMasterLocation(loc.id, { isActive: !loc.isActive });
       showNotification('success', `Location "${loc.village}" marked as ${!loc.isActive ? 'active' : 'inactive'}.`);
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to update location status.');
     }
@@ -1505,11 +1558,54 @@ export const MasterPage: React.FC = () => {
       });
       showNotification('success', `Location for SHG "${editShgModal.group.name}" updated successfully.`);
       setEditShgModal({ open: false, group: null, state: '', district: '', block: '', panchayat: '', village: '', tola: '', address: '' });
-      loadData();
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
     } catch (err: any) {
       showNotification('error', err.message || 'Failed to update SHG location.');
     } finally {
       setSavingShgLocation(false);
+    }
+  };
+
+  // SHG Deletion Handlers (Registered SHGs list)
+  const handleOpenDeleteShgModal = (group: SHGGroup) => {
+    setDeleteShgTarget(group);
+    setDeleteConfirmInput('');
+    setDeleteShgError(null);
+  };
+
+  const handleCloseDeleteShgModal = () => {
+    if (isDeletingShg) return;
+    setDeleteShgTarget(null);
+    setDeleteConfirmInput('');
+    setDeleteShgError(null);
+  };
+
+  const handleConfirmDeleteShg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteShgTarget || deleteConfirmInput.trim() !== deleteShgTarget.name.trim()) return;
+
+    setIsDeletingShg(true);
+    setDeleteShgError(null);
+    try {
+      await api.deleteGroup(deleteShgTarget.id, deleteShgTarget.name);
+      const deletedId = deleteShgTarget.id;
+      const deletedName = deleteShgTarget.name;
+
+      setShgs((prev) => prev.filter((g) => g.id !== deletedId));
+      if (selectedShgId === deletedId) setSelectedShgId('');
+      if (excelTargetShgId === deletedId) setExcelTargetShgId('');
+
+      onGroupDeleted?.(deletedId);
+      setDeleteShgTarget(null);
+      setDeleteConfirmInput('');
+      showNotification('success', `Deleted SHG "${deletedName}" and all associated records.`);
+      await loadData();
+      await Promise.resolve(onRefresh?.()).catch(() => undefined);
+    } catch (err: any) {
+      setDeleteShgError(err?.message || 'Failed to delete SHG.');
+    } finally {
+      setIsDeletingShg(false);
     }
   };
 
@@ -1577,143 +1673,179 @@ export const MasterPage: React.FC = () => {
 
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 animate-fade-in">
       {/* Toast Messages */}
       {successMsg && (
-        <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center justify-between text-sm shadow-lg backdrop-blur-sm animate-in fade-in">
+        <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-center justify-between text-xs font-semibold shadow-xs">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{successMsg}</span>
           </div>
-          <button onClick={() => setSuccessMsg(null)} className="text-emerald-400 hover:text-emerald-200">
+          <button
+            type="button"
+            onClick={() => setSuccessMsg(null)}
+            className="p-1 rounded-lg text-emerald-600 hover:bg-emerald-100 cursor-pointer"
+            aria-label="Dismiss notification"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
       {errorMsg && (
-        <div className="p-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 flex items-center justify-between text-sm shadow-lg backdrop-blur-sm animate-in fade-in">
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-center justify-between text-xs font-semibold shadow-xs">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
             <span>{errorMsg}</span>
           </div>
-          <button onClick={() => setErrorMsg(null)} className="text-rose-400 hover:text-rose-200">
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="p-1 rounded-lg text-rose-600 hover:bg-rose-100 cursor-pointer"
+            aria-label="Dismiss error"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-100 flex items-center gap-2.5">
-            <Building2 className="w-7 h-7 text-indigo-400" />
-            Master Management
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Provision new Self Help Groups, onboard members, bulk import spreadsheets, and manage user accounts.
-          </p>
+      {/* Page Header & Navigation Tabs (Aligned with MIS Light Surface Design) */}
+      <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-xs space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100">
+              <Building2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900">Master Management</h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Provision new Self Help Groups, onboard members, bulk import spreadsheets, and manage user accounts.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadData}
+            disabled={loading}
+            className="self-start sm:self-auto flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-emerald-600' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
-        <button
-          onClick={loadData}
-          disabled={loading}
-          className="self-start sm:self-auto flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/70 text-sm font-medium transition"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-indigo-400' : ''}`} />
-          Refresh
-        </button>
+
+        {/* Tabs */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('shg')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'shg'
+                ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
+                : 'text-slate-600 bg-slate-50 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <Building2 className="w-4 h-4" />
+            <span>SHG Master (New SHG)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('members')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'members'
+                ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
+                : 'text-slate-600 bg-slate-50 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>Member Registration</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('excel')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'excel'
+                ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
+                : 'text-slate-600 bg-slate-50 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Excel Upload (Bulk Import)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('users')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'users'
+                ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
+                : 'text-slate-600 bg-slate-50 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <UserCheck className="w-4 h-4" />
+            <span>User Module</span>
+            <span
+              className={`ml-0.5 text-[11px] px-2 py-0.5 rounded-full font-mono ${
+                activeTab === 'users'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {users.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('locations')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'locations'
+                ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
+                : 'text-slate-600 bg-slate-50 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <MapPin className="w-4 h-4" />
+            <span>Location Master</span>
+            <span
+              className={`ml-0.5 text-[11px] px-2 py-0.5 rounded-full font-mono ${
+                activeTab === 'locations'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {masterLocations.length}
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
-        <button
-          onClick={() => setActiveTab('shg')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition ${
-            activeTab === 'shg'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/25'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-          }`}
-        >
-          <Building2 className="w-4 h-4" />
-          SHG Master (New SHG)
-        </button>
-
-        <button
-          onClick={() => setActiveTab('members')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition ${
-            activeTab === 'members'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/25'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          Member Registration
-        </button>
-
-        <button
-          onClick={() => setActiveTab('excel')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition ${
-            activeTab === 'excel'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/25'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-          }`}
-        >
-          <FileSpreadsheet className="w-4 h-4" />
-          Excel Upload (Bulk Import)
-        </button>
-
-        <button
-          onClick={() => setActiveTab('users')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition ${
-            activeTab === 'users'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/25'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-          }`}
-        >
-          <UserCheck className="w-4 h-4" />
-          User Module
-          <span className="ml-1 text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono">
-            {users.length}
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('locations')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition ${
-            activeTab === 'locations'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/25'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-          }`}
-        >
-          <MapPin className="w-4 h-4" />
-          Location Master
-          <span className="ml-1 text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono">
-            {masterLocations.length}
-          </span>
-        </button>
-      </div>
-
-      {/* TAB 1: SHG Master (Create SHG with Operator Credentials) */}
+      {/* TAB 1: SHG Master (Create SHG aligned with new cycle, location, and role design) */}
       {activeTab === 'shg' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-6">
-            <form onSubmit={handleCreateShg} className="bg-slate-900/90 rounded-2xl border border-slate-800 p-6 shadow-xl space-y-6">
-              <div className="border-b border-slate-800 pb-4">
-                <h2 className="text-lg font-semibold text-slate-100 flex items-center gap-2">
-                  <Building2 className="w-5 h-5 text-indigo-400" />
-                  Register New Self Help Group (SHG)
-                </h2>
-                <p className="text-xs text-slate-400 mt-1">
-                  Creates the SHG, initializes Cycle 1, seeds default loan stamp shapes, and automatically provisions the field operator account.
-                </p>
+            <form onSubmit={handleCreateShg} className="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-6">
+              <div className="border-b border-slate-100 pb-4 flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100 shrink-0">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Register New Self Help Group (SHG)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Creates the SHG with full address hierarchy, initializes Cycle {shgForm.cycleNo || 1} ({shgForm.durationWeeks || 52} weeks) with zero baseline balances, and optionally provisions an SHG PWA login.
+                  </p>
+                </div>
               </div>
 
               {/* 1. SHG Identity */}
               <div className="space-y-4">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">1. SHG Identity</h3>
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">1. SHG Identity</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      SHG Name (English) <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      SHG Name (English) <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="text"
@@ -1721,11 +1853,11 @@ export const MasterPage: React.FC = () => {
                       placeholder="e.g. Mahila Pragati SHG"
                       value={shgForm.name}
                       onChange={(e) => setShgForm({ ...shgForm, name: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
                       Local / Hindi Name
                     </label>
                     <input
@@ -1733,21 +1865,21 @@ export const MasterPage: React.FC = () => {
                       placeholder="e.g. महिला प्रगति स्वयं सहायता समूह"
                       value={shgForm.hindiName}
                       onChange={(e) => setShgForm({ ...shgForm, hindiName: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
                 </div>
               </div>
 
               {/* 2. Geographic Hierarchy & Location */}
-              <div className="space-y-4 pt-4 border-t border-slate-800/80">
+              <div className="space-y-4 pt-5 border-t border-slate-100">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
-                      2. Geographic Hierarchy &amp; Location
+                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                      2. Geographic Hierarchy &amp; Full Address
                     </h3>
-                    <p className="text-[11px] text-slate-400 mt-0.5">
-                      Select State ➔ District ➔ Block ➔ Panchayat ➔ Village sequentially, then enter Tola
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Select State ➔ District ➔ Block ➔ Panchayat ➔ Village sequentially, then enter Tola &amp; Ward / Address
                     </p>
                   </div>
                   <button
@@ -1756,38 +1888,44 @@ export const MasterPage: React.FC = () => {
                       setActiveTab('locations');
                       openAddLocationModal();
                     }}
-                    className="self-start sm:self-auto text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-lg transition cursor-pointer"
+                    className="self-start sm:self-auto text-[11px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 rounded-xl transition cursor-pointer"
                   >
                     + Add Village in Master
                   </button>
                 </div>
 
                 {/* Live Hierarchy Breadcrumb */}
-                <div className="px-3 py-2 rounded-xl bg-slate-950/60 border border-slate-800/80 text-[11px] flex items-center gap-1.5 flex-wrap">
-                  <MapPin className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  <span className={shgForm.state ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] flex items-center gap-1.5 flex-wrap">
+                  <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className={shgForm.state ? 'text-slate-900 font-bold' : 'text-slate-400 italic'}>
                     {shgForm.state || 'State'}
                   </span>
-                  <span className="text-slate-600">➔</span>
-                  <span className={shgForm.district ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                  <span className="text-slate-400">➔</span>
+                  <span className={shgForm.district ? 'text-slate-900 font-bold' : 'text-slate-400 italic'}>
                     {shgForm.district || 'District'}
                   </span>
-                  <span className="text-slate-600">➔</span>
-                  <span className={shgForm.block ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                  <span className="text-slate-400">➔</span>
+                  <span className={shgForm.block ? 'text-slate-900 font-bold' : 'text-slate-400 italic'}>
                     {shgForm.block || 'Block'}
                   </span>
-                  <span className="text-slate-600">➔</span>
-                  <span className={shgForm.panchayat ? 'text-slate-200 font-semibold' : 'text-slate-500 italic'}>
+                  <span className="text-slate-400">➔</span>
+                  <span className={shgForm.panchayat ? 'text-slate-900 font-bold' : 'text-slate-400 italic'}>
                     {shgForm.panchayat || 'Panchayat'}
                   </span>
-                  <span className="text-slate-600">➔</span>
-                  <span className={shgForm.village ? 'text-emerald-400 font-semibold' : 'text-slate-500 italic'}>
+                  <span className="text-slate-400">➔</span>
+                  <span className={shgForm.village ? 'text-emerald-700 font-bold' : 'text-slate-400 italic'}>
                     {shgForm.village || 'Village'}
                   </span>
                   {shgForm.tola.trim() && (
                     <>
-                      <span className="text-slate-600">➔</span>
-                      <span className="text-amber-300 font-semibold">{shgForm.tola.trim()}</span>
+                      <span className="text-slate-400">➔</span>
+                      <span className="text-amber-700 font-bold">{shgForm.tola.trim()}</span>
+                    </>
+                  )}
+                  {shgForm.address.trim() && (
+                    <>
+                      <span className="text-slate-400">•</span>
+                      <span className="text-slate-700 font-medium">{shgForm.address.trim()}</span>
                     </>
                   )}
                 </div>
@@ -1795,8 +1933,8 @@ export const MasterPage: React.FC = () => {
                 {/* Row 1: State, District, Block */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      State <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      State <span className="text-rose-500">*</span>
                     </label>
                     <select
                       required
@@ -1812,11 +1950,11 @@ export const MasterPage: React.FC = () => {
                           tola: '',
                         })
                       }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-white border border-slate-200 text-slate-800 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition cursor-pointer"
                     >
                       <option value="">-- Select State --</option>
                       {cascadeStates.map((st) => (
-                        <option key={st} value={st} className="bg-slate-900">
+                        <option key={st} value={st}>
                           {st}
                         </option>
                       ))}
@@ -1824,8 +1962,8 @@ export const MasterPage: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      District <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      District <span className="text-rose-500">*</span>
                     </label>
                     <select
                       required
@@ -1841,7 +1979,7 @@ export const MasterPage: React.FC = () => {
                           tola: '',
                         })
                       }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-white border border-slate-200 text-slate-800 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="">
                         {!shgForm.state
@@ -1851,7 +1989,7 @@ export const MasterPage: React.FC = () => {
                           : '-- Select District --'}
                       </option>
                       {shgDistrictOptions.map((dst) => (
-                        <option key={dst} value={dst} className="bg-slate-900">
+                        <option key={dst} value={dst}>
                           {dst}
                         </option>
                       ))}
@@ -1859,8 +1997,8 @@ export const MasterPage: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Block <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Block <span className="text-rose-500">*</span>
                     </label>
                     <select
                       required
@@ -1875,7 +2013,7 @@ export const MasterPage: React.FC = () => {
                           tola: '',
                         })
                       }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-white border border-slate-200 text-slate-800 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="">
                         {!shgForm.district
@@ -1885,7 +2023,7 @@ export const MasterPage: React.FC = () => {
                           : '-- Select Block --'}
                       </option>
                       {shgBlockOptions.map((blk) => (
-                        <option key={blk} value={blk} className="bg-slate-900">
+                        <option key={blk} value={blk}>
                           {blk}
                         </option>
                       ))}
@@ -1896,8 +2034,8 @@ export const MasterPage: React.FC = () => {
                 {/* Row 2: Gram Panchayat, Village, Tola */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Gram Panchayat <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Gram Panchayat <span className="text-rose-500">*</span>
                     </label>
                     <select
                       required
@@ -1911,7 +2049,7 @@ export const MasterPage: React.FC = () => {
                           tola: '',
                         })
                       }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-white border border-slate-200 text-slate-800 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="">
                         {!shgForm.block
@@ -1921,7 +2059,7 @@ export const MasterPage: React.FC = () => {
                           : '-- Select Panchayat --'}
                       </option>
                       {shgPanchayatOptions.map((pan) => (
-                        <option key={pan} value={pan} className="bg-slate-900">
+                        <option key={pan} value={pan}>
                           {pan}
                         </option>
                       ))}
@@ -1929,8 +2067,8 @@ export const MasterPage: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Village <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Village <span className="text-rose-500">*</span>
                     </label>
                     <select
                       required
@@ -1943,7 +2081,7 @@ export const MasterPage: React.FC = () => {
                           tola: '',
                         })
                       }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-white border border-slate-200 text-slate-800 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="">
                         {!shgForm.panchayat
@@ -1953,7 +2091,7 @@ export const MasterPage: React.FC = () => {
                           : '-- Select Village --'}
                       </option>
                       {shgVillageOptions.map((v) => (
-                        <option key={v} value={v} className="bg-slate-900">
+                        <option key={v} value={v}>
                           {v}
                         </option>
                       ))}
@@ -1961,23 +2099,23 @@ export const MasterPage: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
                       Tola / Hamlet
                     </label>
                     <input
                       type="text"
                       disabled={!shgForm.village}
-                      placeholder={shgForm.village ? 'e.g. Purab Tola, Ward 2' : 'Select Village first'}
+                      placeholder={shgForm.village ? 'e.g. Paswan Tola' : 'Select Village first'}
                       value={shgForm.tola}
                       onChange={(e) => setShgForm({ ...shgForm, tola: e.target.value })}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-indigo-500 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition disabled:opacity-50 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
 
                 {/* Row 3: Ward No. / Address */}
                 <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
                     Address / Ward No. (Optional)
                   </label>
                   <input
@@ -1986,22 +2124,23 @@ export const MasterPage: React.FC = () => {
                     placeholder={shgForm.village ? 'e.g. Ward No. 10, Near Community Center' : 'Select Village first'}
                     value={shgForm.address}
                     onChange={(e) => setShgForm({ ...shgForm, address: e.target.value })}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-indigo-500 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
 
-              {/* 3. Cycle, Meeting Schedule & Savings Rules */}
-              <div className="space-y-4 pt-4 border-t border-slate-800/80">
+              {/* 3. Cycle, Schedule & Savings Configuration */}
+              <div className="space-y-4 pt-5 border-t border-slate-100">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
                     3. Cycle, Schedule &amp; Savings Configuration
                   </h3>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-semibold">
+                  <div className="flex items-center flex-wrap gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                      <Calendar className="w-3 h-3" />
                       Meeting Day: {derivedShgMeetingDay}
                     </span>
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
                       {shgCycleWeekPreview.isPreCycle
                         ? `Pre-Cycle (Wk 1 starts ${shgCycleWeekPreview.week1Monday})`
                         : shgCycleWeekPreview.weekNumber !== null
@@ -2011,10 +2150,10 @@ export const MasterPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Current Cycle No. <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Current Cycle No. <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="number"
@@ -2023,13 +2162,13 @@ export const MasterPage: React.FC = () => {
                       max="50"
                       value={shgForm.cycleNo}
                       onChange={(e) => setShgForm({ ...shgForm, cycleNo: Number(e.target.value) })}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Cycle Start Date <span className="text-rose-400">*</span>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Cycle Start Date <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="date"
@@ -2043,12 +2182,42 @@ export const MasterPage: React.FC = () => {
                           meetingDay: getWeekdayNameFromYMD(nextDate),
                         });
                       }}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Duration (Weeks) <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min="1"
+                      max="104"
+                      value={shgForm.durationWeeks}
+                      onChange={(e) => setShgForm({ ...shgForm, durationWeeks: Number(e.target.value) })}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Cycle End Date (Auto)
+                    </label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={derivedShgCycleEndDate}
+                      title="Auto-computed from Cycle Start Date and Duration Weeks; pauses deposits after cycle-end week submission"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 font-mono font-bold text-xs focus:outline-none cursor-default"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
                       Meeting Day (Auto)
                     </label>
                     <input
@@ -2056,78 +2225,82 @@ export const MasterPage: React.FC = () => {
                       readOnly
                       value={derivedShgMeetingDay}
                       title="Derived automatically from Cycle Start Date"
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/60 text-emerald-300 font-semibold text-xs focus:outline-none cursor-default"
+                      className="w-full px-3 py-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 text-emerald-800 font-bold text-xs focus:outline-none cursor-default"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Stamp Value (₹)</label>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Stamp Value (₹)
+                    </label>
                     <input
                       type="number"
                       min="10"
                       step="10"
                       value={shgForm.stampValue}
                       onChange={(e) => setShgForm({ ...shgForm, stampValue: Number(e.target.value) })}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1.5">Max Stamps / Member</label>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Max Stamps / Member
+                    </label>
                     <input
                       type="number"
                       min="1"
                       max="50"
                       value={shgForm.maxStampsPerMember}
                       onChange={(e) => setShgForm({ ...shgForm, maxStampsPerMember: Number(e.target.value) })}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 text-xs focus:outline-none focus:border-indigo-500 transition"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                     />
                   </div>
                 </div>
               </div>
 
-              {/* 4. Optional Operator Credentials */}
-              <div className="space-y-4 pt-2 border-t border-slate-800/80 bg-slate-950/40 p-4 rounded-xl border border-slate-800">
+              {/* 4. Optional SHG PWA Login Credentials */}
+              <div className="space-y-3.5 pt-4 border-t border-slate-100 bg-slate-50/80 p-4 rounded-xl border border-slate-200/80">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <label className="flex items-center gap-2.5 cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={provisionOperatorWithShg}
                       onChange={(e) => setProvisionOperatorWithShg(e.target.checked)}
-                      className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-800 border-slate-700 cursor-pointer"
+                      className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
                     />
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                      <KeyRound className="w-4 h-4 text-indigo-400" />
-                      4. Provision Field Operator Account Now (Optional)
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+                      <KeyRound className="w-4 h-4 text-emerald-600" />
+                      4. Provision SHG Field User (PWA Login — Optional)
                     </span>
                   </label>
-                  <span className="text-[11px] text-slate-400">
-                    {provisionOperatorWithShg ? 'Role: Operator (PWA)' : 'Optional — Assign member as operator later'}
+                  <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
+                    {provisionOperatorWithShg ? 'Role: SHG (PWA User)' : 'Optional — Assign member or DO later'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Field operators are usually members of the SHG. You can leave this unassigned now and assign any member as an operator after enrolling members, or create an operator account separately in User Management.
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  You can create a dedicated PWA field login (<code className="px-1 py-0.5 rounded bg-slate-200/70 text-slate-700 font-mono">shg</code> role) now, assign an enrolled SHG member later in Member Registration, or assign an existing Development Officer (DO) from the User Module.
                 </p>
 
                 {provisionOperatorWithShg && (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800/60 animate-fadeIn">
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-slate-200 animate-fade-in">
                     <div>
-                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Operator Username <span className="text-rose-400">*</span>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                        SHG Username <span className="text-rose-500">*</span>
                       </label>
                       <input
                         type="text"
                         required={provisionOperatorWithShg}
-                        placeholder="e.g. pragati_op"
+                        placeholder="e.g. pragati_shg"
                         value={shgForm.operatorUsername}
                         onChange={(e) => setShgForm({ ...shgForm, operatorUsername: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/90 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:border-indigo-500 transition"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Initial Password <span className="text-rose-400">*</span>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                        Initial Password <span className="text-rose-500">*</span>
                       </label>
                       <div className="relative">
                         <input
@@ -2136,12 +2309,12 @@ export const MasterPage: React.FC = () => {
                           placeholder="Min 6 characters"
                           value={shgForm.operatorPassword}
                           onChange={(e) => setShgForm({ ...shgForm, operatorPassword: e.target.value })}
-                          className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-slate-800/90 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:border-indigo-500 transition"
+                          className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                         />
                         <button
                           type="button"
                           onClick={() => setShowPass(!showPass)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
                         >
                           {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
@@ -2149,15 +2322,15 @@ export const MasterPage: React.FC = () => {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Operator Name
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                        User Full Name
                       </label>
                       <input
                         type="text"
-                        placeholder="e.g. Ramesh Kumar (Secretary)"
+                        placeholder="e.g. Sunita Devi (Secretary)"
                         value={shgForm.operatorFullName}
                         onChange={(e) => setShgForm({ ...shgForm, operatorFullName: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800/90 border border-slate-700/80 text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:border-indigo-500 transition"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-900 placeholder-slate-400 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
                       />
                     </div>
                   </div>
@@ -2168,59 +2341,100 @@ export const MasterPage: React.FC = () => {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 cursor-pointer"
+                  className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm shadow-emerald-600/20 transition disabled:opacity-50 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
-                  {loading ? 'Creating Group...' : provisionOperatorWithShg ? 'Create SHG & Provision Operator' : 'Create SHG Group'}
+                  <span>
+                    {loading
+                      ? 'Creating SHG...'
+                      : provisionOperatorWithShg
+                      ? 'Create SHG & Provision PWA User'
+                      : 'Create SHG Group'}
+                  </span>
                 </button>
               </div>
             </form>
           </div>
 
-          {/* Quick Guide / Info */}
+          {/* Right Sidebar: Workflow Summary & Registered SHGs */}
           <div className="space-y-4">
-            <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-                <HelpCircle className="w-4 h-4 text-indigo-400" />
-                SHG Creation Workflow
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <HelpCircle className="w-4 h-4 text-emerald-600" />
+                <span>SHG Creation Workflow</span>
               </h3>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                When you create a Self Help Group via the MIS Master, the system executes the following steps in one atomic transaction:
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Creating an SHG executes all setup steps in one atomic transaction aligned with the cycle &amp; PWA model:
               </p>
-              <ul className="text-xs text-slate-300 space-y-2 list-disc pl-4">
-                <li>Allocates unique Group ID with location metadata.</li>
-                <li>Initializes Cycle 1 with weekly meeting frequency and passbook shapes.</li>
-                <li>Creates the Operator user account linked to the group.</li>
-                <li>Operator can immediately log in to the PWA app to record weekly savings and loans.</li>
+              <ul className="text-xs text-slate-700 space-y-2 list-disc pl-4">
+                <li>Stores complete 7-level address (State ➔ District ➔ Block ➔ Panchayat ➔ Village ➔ Tola ➔ Ward/Address).</li>
+                <li>Initializes <strong>Cycle {shgForm.cycleNo || 1}</strong> ({shgForm.durationWeeks || 52} weeks) with Cash in Box, Loans, and Outstanding starting at ₹0.</li>
+                <li>Applies Settings defaults for loan/repayment approvals (loans &amp; repayments require admin sign-off; savings auto-approve) and seeds repayment/loan shapes.</li>
+                <li>Optionally provisions an <code className="px-1 rounded bg-slate-100 font-mono text-[11px]">shg</code> PWA account ready for login.</li>
               </ul>
             </div>
 
-            <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-200">Active SHGs ({shgs.length})</h3>
-              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                {shgs.map((g) => (
-                  <div key={g.id} className="p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/50 flex items-center justify-between text-xs">
-                    <div>
-                      <p className="font-semibold text-slate-200">{g.name}</p>
-                      <p className="text-slate-400 text-[11px]">
-                        {g.tola ? `${g.tola}, ` : ''}{g.village ? `${g.village}, ` : ''}{g.panchayat || ''}, {g.block || ''}, {g.district}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 font-mono text-[11px]">
-                        {g.memberCount} members
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => openEditShgModal(g)}
-                        title="Edit SHG Location Details"
-                        className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-indigo-300 transition"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">Active SHGs ({shgs.length})</h3>
+                <span className="text-[11px] font-semibold text-slate-400">Location &amp; Cycle</span>
+              </div>
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                {shgs.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">
+                    No active SHGs registered yet.
                   </div>
-                ))}
+                ) : (
+                  shgs.map((g) => (
+                    <div
+                      key={g.id}
+                      className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 hover:border-slate-300 transition flex items-start justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900 truncate">{g.name}</p>
+                        <p className="text-slate-500 text-[11px] truncate mt-0.5">
+                          {[g.address, g.tola, g.village, g.panchayat, g.block, g.district]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px]">
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60 font-semibold">
+                            <Layers className="w-2.5 h-2.5" />
+                            Cycle {g.currentCycle?.cycleNo || 1}
+                            {g.currentCycle?.currentWeek ? ` • Wk ${g.currentCycle.currentWeek}` : ''}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/60 font-bold">
+                            {g.memberCount ?? 0} members
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/60 font-semibold">
+                            Box ₹{(g.currentCycle?.currentBalance ?? 0).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditShgModal(g)}
+                          title="Edit SHG Location Details"
+                          className="p-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-500 hover:text-emerald-700 border border-slate-200 transition cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDeleteShgModal(g)}
+                            title={`Delete ${g.name}`}
+                            aria-label={`Delete ${g.name}`}
+                            className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -3720,6 +3934,123 @@ export const MasterPage: React.FC = () => {
                   className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-lg shadow-indigo-600/25 transition disabled:opacity-50"
                 >
                   {savingShgLocation ? 'Saving...' : 'Update SHG Location'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE SHG VERIFICATION MODAL */}
+      {deleteShgTarget && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-slate-900/50 backdrop-blur-xs"
+            onClick={handleCloseDeleteShgModal}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="master-delete-shg-modal-title"
+            className="relative w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+          >
+            <div className="px-6 py-4 bg-rose-50/90 border-b border-rose-200 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-rose-100 text-rose-700 border border-rose-200 shrink-0 mt-0.5">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="master-delete-shg-modal-title" className="text-base font-bold text-slate-900">
+                    Delete SHG Permanently
+                  </h3>
+                  <p className="text-xs text-rose-700 font-medium mt-0.5">
+                    This action cannot be undone.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingShg}
+                onClick={handleCloseDeleteShgModal}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-700 hover:bg-rose-100 transition-colors cursor-pointer disabled:opacity-50"
+                aria-label="Close delete dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmDeleteShg} className="p-6 space-y-4">
+              <div className="p-3.5 rounded-xl bg-rose-50/60 border border-rose-200/80 text-xs text-slate-700 leading-relaxed space-y-1.5">
+                <p>
+                  All associated data of{' '}
+                  <span className="font-bold text-slate-900">{deleteShgTarget.name}</span> will be
+                  permanently deleted, including:
+                </p>
+                <ul className="list-disc list-inside text-[11px] text-slate-600 space-y-0.5">
+                  <li>All SHG members and member cycle balances</li>
+                  <li>All weekly deposits, loans, and repayments</li>
+                  <li>All ledger entries, loan shapes, and cycles</li>
+                  <li>SHG field login accounts (DO accounts remain intact)</li>
+                </ul>
+              </div>
+
+              {deleteShgError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{deleteShgError}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="master-delete-shg-confirm-input"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Type{' '}
+                  <span className="font-mono font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200 select-all">
+                    {deleteShgTarget.name}
+                  </span>{' '}
+                  to confirm deletion:
+                </label>
+                <input
+                  id="master-delete-shg-confirm-input"
+                  type="text"
+                  autoFocus
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={isDeletingShg}
+                  value={deleteConfirmInput}
+                  onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                  placeholder={deleteShgTarget.name}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 font-medium focus:ring-2 focus:ring-rose-500 focus:border-rose-500 focus:outline-hidden disabled:opacity-50"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={isDeletingShg}
+                  onClick={handleCloseDeleteShgModal}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isDeletingShg || deleteConfirmInput.trim() !== deleteShgTarget.name.trim()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {isDeletingShg ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Deleting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete SHG</span>
+                    </>
+                  )}
                 </button>
               </div>
             </form>

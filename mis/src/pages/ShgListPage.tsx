@@ -67,7 +67,8 @@ interface GroupDetailData extends SHGGroup {
 interface ShgListPageProps {
   groups: SHGGroup[];
   locationHierarchy: LocationHierarchy;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
+  onGroupDeleted?: (deletedId: string) => void;
   onOpenCreateModal: () => void;
 }
 
@@ -77,6 +78,7 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
   groups,
   locationHierarchy,
   onRefresh,
+  onGroupDeleted,
   onOpenCreateModal,
 }) => {
   // Cascading Filter States
@@ -395,12 +397,12 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
 
   const handleConfirmDelete = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deleteTarget || deleteConfirmInput !== deleteTarget.name) return;
+    if (!deleteTarget || deleteConfirmInput.trim() !== deleteTarget.name.trim()) return;
 
     setIsDeleting(true);
     setDeleteError(null);
     try {
-      await api.deleteGroup(deleteTarget.id, deleteConfirmInput);
+      await api.deleteGroup(deleteTarget.id, deleteTarget.name);
       const deletedName = deleteTarget.name;
       const deletedId = deleteTarget.id;
 
@@ -410,13 +412,14 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
         setIsEditing(false);
       }
 
+      onGroupDeleted?.(deletedId);
       setDeleteTarget(null);
       setDeleteConfirmInput('');
       setPageNotice({
         type: 'success',
         text: `Deleted SHG "${deletedName}" and all associated records.`,
       });
-      onRefresh();
+      await Promise.resolve(onRefresh()).catch(() => undefined);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to delete SHG.';
       setDeleteError(msg);
@@ -798,7 +801,17 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                   <div className="text-[11px] text-emerald-700 font-medium flex items-center gap-1 mt-0.5 truncate">
                     <MapPin className="w-3 h-3 shrink-0" />
                     <span className="truncate">
-                      {selectedGroup.panchayat}, {selectedGroup.block}, {selectedGroup.district}, {selectedGroup.state}
+                      {[
+                        selectedGroup.address,
+                        selectedGroup.tola,
+                        selectedGroup.village,
+                        selectedGroup.panchayat,
+                        selectedGroup.block,
+                        selectedGroup.district,
+                        selectedGroup.state,
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
                     </span>
                   </div>
                 </div>
@@ -1339,13 +1352,27 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleCloseDrawer}
-                  className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
-                >
-                  Close Drawer
-                </button>
+                <div className="w-full flex items-center justify-between gap-2.5">
+                  <div>
+                    {isAdmin && selectedGroup && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDeleteModal(selectedGroup)}
+                        className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete SHG</span>
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCloseDrawer}
+                    className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Close Drawer
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -1448,7 +1475,7 @@ export const ShgListPage: React.FC<ShgListPageProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isDeleting || deleteConfirmInput !== deleteTarget.name}
+                  disabled={isDeleting || deleteConfirmInput.trim() !== deleteTarget.name.trim()}
                   className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   {isDeleting ? (

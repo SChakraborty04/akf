@@ -22,13 +22,13 @@ export type WriteCtx = { groupId: string; userId: string; today: string };
 type DepositRow = typeof deposits.$inferSelect;
 
 function where(groupId: string, f: DepositFilters): SQL {
-  const conds: (SQL | undefined)[] = [eq(deposits.groupId, groupId)];
+  const conds: (SQL | undefined)[] = [eq(deposits.groupId, groupId), ne(deposits.approvalStatus, 'rejected')];
   if (f.from) conds.push(gte(deposits.date, f.from));
   if (f.to) conds.push(lte(deposits.date, f.to));
   if (f.memberId) {
     conds.push(
       exists(
-        sql`(select 1 from ${depositItems} where ${depositItems.depositId} = ${deposits.id} and ${depositItems.memberId} = ${f.memberId})`,
+        sql`(select 1 from ${depositItems} where ${depositItems.depositId} = ${deposits.id} and ${depositItems.memberId} = ${f.memberId} and ${depositItems.approvalStatus} <> 'rejected')`,
       ),
     );
   }
@@ -50,7 +50,7 @@ async function loadItems(db: Db, depositIds: string[]) {
     })
     .from(depositItems)
     .innerJoin(members, eq(members.id, depositItems.memberId))
-    .where(inArray(depositItems.depositId, depositIds))
+    .where(and(inArray(depositItems.depositId, depositIds), ne(depositItems.approvalStatus, 'rejected')))
     .orderBy(members.hhNo);
   for (const { depositId, ...item } of rows) {
     const list = map.get(depositId) ?? [];
@@ -96,7 +96,7 @@ export async function listDeposits(db: Db, groupId: string, filters: DepositFilt
           .select({ amount: sql<number>`coalesce(sum(${depositItems.amount}), 0)::int`, stamps: sql<number>`coalesce(sum(${depositItems.stamps}), 0)::int` })
           .from(depositItems)
           .innerJoin(deposits, eq(deposits.id, depositItems.depositId))
-          .where(and(w, eq(depositItems.memberId, filters.memberId)))
+          .where(and(w, eq(depositItems.memberId, filters.memberId), ne(depositItems.approvalStatus, 'rejected')))
       : db
           .select({ amount: sql<number>`coalesce(sum(${deposits.totalAmount}), 0)::int`, stamps: sql<number>`coalesce(sum(${deposits.totalStamps}), 0)::int` })
           .from(deposits)

@@ -338,7 +338,18 @@ export const translations = {
     principalOutstandingLabel: "Principal Outstanding",
     errOverpaymentExceeded: "Repayment exceeds total outstanding balance ({limit})",
     overpaymentWarning: "Payment exceeds total due by {excess}",
-    memberCycleLoanLabel: "Cycle Balance"
+    memberCycleLoanLabel: "Cycle Balance",
+    interestRepaymentTitle: "Interest Repayment (Shapes)",
+    principalRepaymentTitle: "Principal Repayment",
+    addPrincipalRow: "Add Principal",
+    noPrincipalAdded: "No principal repayment rows added",
+    principalSubtotalLabel: "Principal Paid",
+    interestSubtotalLabel: "Interest Paid",
+    errAddRepaymentEntry: "Add at least one interest stamp or principal entry",
+    errInterestOverpaymentExceeded: "Interest payment exceeds unpaid interest ({limit})",
+    errPrincipalOverpaymentExceeded: "Principal payment exceeds remaining principal ({limit})",
+    interestOverpaymentWarning: "Interest payment exceeds interest due by {excess}",
+    principalOverpaymentWarning: "Principal payment exceeds remaining principal by {excess}"
   },
   hi: {
     // App & Header
@@ -679,6 +690,17 @@ export const translations = {
     principalOutstandingLabel: "शेष मूलधन",
     errOverpaymentExceeded: "अदायगी राशि कुल बकाया ({limit}) से अधिक नहीं हो सकती",
     overpaymentWarning: "भुगतान कुल बकाया से {excess} अधिक है",
-    memberCycleLoanLabel: "चक्र बकाया"
+    memberCycleLoanLabel: "चक्र बकाया",
+    interestRepaymentTitle: "ब्याज अदायगी (आकृति स्टाम्प)",
+    principalRepaymentTitle: "मूलधन अदायगी",
+    addPrincipalRow: "मूलधन जोड़ें",
+    noPrincipalAdded: "कोई मूलधन प्रविष्टि नहीं जोड़ी गई",
+    principalSubtotalLabel: "मूलधन भुगतान",
+    interestSubtotalLabel: "ब्याज भुगतान",
+    errAddRepaymentEntry: "कृपया कम से कम एक ब्याज स्टाम्प या मूलधन राशि जोड़ें",
+    errInterestOverpaymentExceeded: "ब्याज भुगतान बकाया ब्याज ({limit}) से अधिक नहीं हो सकता",
+    errPrincipalOverpaymentExceeded: "मूलधन भुगतान शेष मूलधन ({limit}) से अधिक नहीं हो सकता",
+    interestOverpaymentWarning: "ब्याज भुगतान देय ब्याज से {excess} अधिक है",
+    principalOverpaymentWarning: "मूलधन भुगतान शेष मूलधन से {excess} अधिक है"
   }
 };

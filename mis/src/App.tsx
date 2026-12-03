@@ -144,6 +144,20 @@ export const App: React.FC = () => {
     loadAllData(currentUser);
   }, [currentUser?.id]);
 
+  const handleGroupDeleted = useCallback((deletedId: string) => {
+    setGroups((prev) => prev.filter((g) => g.id !== deletedId));
+    const u = api.getUser();
+    if (u?.id) {
+      const cached = api.getCachedBootstrap(u.id);
+      if (cached) {
+        api.saveCachedBootstrap(u.id, {
+          ...cached,
+          groups: (cached.groups || []).filter((g) => g.id !== deletedId),
+        });
+      }
+    }
+  }, []);
+
   const handleLogout = () => {
     api.logout();
     setCurrentUser(null);
@@ -241,6 +255,7 @@ export const App: React.FC = () => {
                   groups={groups}
                   locationHierarchy={locationHierarchy}
                   onRefresh={() => loadAllData()}
+                  onGroupDeleted={handleGroupDeleted}
                   onOpenCreateModal={() => handleNavigate('master')}
                 />
               )}
@@ -252,7 +267,12 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {activePage === 'master' && <MasterPage />}
+              {activePage === 'master' && (
+                <MasterPage
+                  onRefresh={() => loadAllData()}
+                  onGroupDeleted={handleGroupDeleted}
+                />
+              )}
 
               {activePage === 'settings' && <SettingsPage />}
             </>

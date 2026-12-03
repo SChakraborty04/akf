@@ -438,7 +438,15 @@ export function DataProvider({ children }) {
     return { success: true, isOffline: Boolean(api.getToken()), data: newLoan };
   };
 
-  const addRepayment = async ({ loanId, memberId, memberName, amountPaid, date, stamps }) => {
+  const addRepayment = async ({
+    loanId,
+    memberId,
+    memberName,
+    amountPaid,
+    date,
+    stamps,
+    principalAmounts,
+  }) => {
     const repaymentDate = date || getLocalTodayYMD();
     const current = dataRef.current;
     const targetLoan = loanId ? current.loans.find((l) => l.id === loanId) : null;
@@ -451,8 +459,9 @@ export function DataProvider({ children }) {
     const resolvedMemberName =
       memberName || targetLoan?.memberName || resolvedMember?.name || 'Member';
 
+    const hasEntries = (stamps || []).length > 0 || (principalAmounts || []).length > 0;
     const canUseApi =
-      api.getToken() && (isUUID(resolvedMemberId) || isUUID(loanId)) && (stamps || []).length > 0;
+      api.getToken() && (isUUID(resolvedMemberId) || isUUID(loanId)) && hasEntries;
 
     if (canUseApi) {
       try {
@@ -460,9 +469,10 @@ export function DataProvider({ children }) {
           ...(isUUID(loanId) ? { loanId } : {}),
           memberId: isUUID(resolvedMemberId) ? resolvedMemberId : undefined,
           date: repaymentDate,
-          stamps: stamps.map((st) => ({
+          stamps: (stamps || []).map((st) => ({
             shape: st.shape || st.shapeId || st.code,
           })),
+          ...(Array.isArray(principalAmounts) ? { principalAmounts } : {}),
         });
         if (res) {
           await syncSnapshot();
@@ -477,31 +487,51 @@ export function DataProvider({ children }) {
     }
 
     const mc = resolvedMember?.cycleStats;
+    const explicitIntSum = (stamps || []).reduce((sum, st) => sum + Number(st.value || 0), 0);
+    const explicitPrinSum = Array.isArray(principalAmounts)
+      ? principalAmounts.reduce((sum, v) => sum + Number(v || 0), 0)
+      : null;
+
     const waterfall = mc
       ? (() => {
           const totalOut = Math.max(0, Number(mc.totalOutstanding ?? 0));
           const intOut = Math.max(0, Number(mc.interestOutstanding ?? 0));
           const prinOut = Math.max(0, totalOut - intOut);
-          const interestDeducted = Math.min(amountPaid, intOut);
-          const principalDeducted = Math.min(prinOut, Math.max(0, amountPaid - interestDeducted));
-          const newTotalOut = Math.max(0, totalOut - (interestDeducted + principalDeducted));
+          const interestDeducted =
+            explicitPrinSum !== null
+              ? Math.min(explicitIntSum, intOut)
+              : Math.min(amountPaid, intOut);
+          const principalDeducted =
+            explicitPrinSum !== null
+              ? Math.min(explicitPrinSum, prinOut)
+              : Math.min(prinOut, Math.max(0, amountPaid - interestDeducted));
+          const finalPaid = interestDeducted + principalDeducted;
+          const newTotalOut = Math.max(0, totalOut - finalPaid);
           return {
-            amountPaid,
+            amountPaid: finalPaid,
             interestDeducted,
             principalDeducted,
             newRemainingPrincipal: Math.max(0, prinOut - principalDeducted),
             willBeFullyPaid: newTotalOut <= 0,
           };
         })()
-      : targetLoan
-        ? processRepaymentWaterfall(targetLoan, current.repayments, amountPaid, repaymentDate)
-        : {
-            amountPaid,
-            interestDeducted: 0,
-            principalDeducted: amountPaid,
+      : explicitPrinSum !== null
+        ? {
+            amountPaid: explicitIntSum + explicitPrinSum,
+            interestDeducted: explicitIntSum,
+            principalDeducted: explicitPrinSum,
             newRemainingPrincipal: 0,
             willBeFullyPaid: false,
-          };
+          }
+        : targetLoan
+          ? processRepaymentWaterfall(targetLoan, current.repayments, amountPaid, repaymentDate)
+          : {
+              amountPaid,
+              interestDeducted: 0,
+              principalDeducted: amountPaid,
+              newRemainingPrincipal: 0,
+              willBeFullyPaid: false,
+            };
 
     const repaymentId = 'rep-' + Date.now();
     const ledgerId = 'led-' + Date.now();

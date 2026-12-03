@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, lte, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, lte, ne, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { loanShapes, loans, memberCycle, members, repaymentStamps, repayments } from '../db/schema';
 import { assertDateAllowed } from '../lib/dates';
@@ -13,6 +13,8 @@ import { paidTotalsByLoan, totalsOf } from './loan-queries';
 
 export type RepaymentFilters = { from?: string; to?: string; memberId?: string; loanId?: string };
 
+export const ALLOWED_PRINCIPAL_AMOUNTS = new Set([100, 200, 500, 1000, 5000, 10000]);
+
 export type RepaymentInput = {
   /** Optional audit link to a loan row; debt balances are fetched from `member_cycle`. */
   loanId?: string;
@@ -20,13 +22,16 @@ export type RepaymentInput = {
   memberId?: string;
   date?: string;
   clientId?: string;
+  /** Shape stamps (when `principalAmounts` is provided, stamps are strictly for interest). */
   stamps: { shape: string }[];
+  /** Selected principal repayment dropdown amounts (100, 200, 500, 1000, 5000, 10000). */
+  principalAmounts?: number[];
 };
 
 type StampView = { shape: string; shapeName: string; value: number };
 
 function where(groupId: string, f: RepaymentFilters): SQL {
-  const conds: (SQL | undefined)[] = [eq(repayments.groupId, groupId)];
+  const conds: (SQL | undefined)[] = [eq(repayments.groupId, groupId), ne(repayments.approvalStatus, 'rejected')];
   if (f.from) conds.push(gte(repayments.date, f.from));
   if (f.to) conds.push(lte(repayments.date, f.to));
   if (f.memberId) conds.push(eq(repayments.memberId, f.memberId));
@@ -187,6 +192,8 @@ type CycleWaterfall = {
   newRemainingPrincipal: number;
   newTotalOutstanding: number;
   willBeFullyPaid: boolean;
+  interestExcess: number;
+  principalExcess: number;
   excess: number;
 };
 
@@ -198,6 +205,7 @@ type Prepared = {
   memberName: string;
   date: string;
   stamps: { shapeId: string; code: string; name: string; value: number }[];
+  principalAmounts: number[];
   amount: number;
   details: CycleDebtDetails;
   waterfall: CycleWaterfall;
@@ -288,16 +296,46 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
       value: repaymentStampValue(shape.value, group.repaymentStampRate),
     };
   });
-  const amount = stamps.reduce((sum, s) => sum + s.value, 0);
+  const stampAmount = stamps.reduce((sum, s) => sum + s.value, 0);
 
-  // Interest-first waterfall based on `member_cycle.interest_outstanding` & `total_outstanding - interest_outstanding`
-  const interestDeducted = Math.min(amount, interestOutstanding);
-  const remainingAfterInterest = Math.max(0, amount - interestDeducted);
-  const principalDeducted = Math.min(principalOutstanding, remainingAfterInterest);
+  const hasExplicitPrincipal = input.principalAmounts !== undefined;
+  const principalAmounts = (input.principalAmounts ?? []).map((v) => Number(v));
+  const invalidPrincipal = principalAmounts.filter((v) => !ALLOWED_PRINCIPAL_AMOUNTS.has(v));
+  if (invalidPrincipal.length > 0) {
+    throw unprocessable('Invalid principal repayment denomination', 'INVALID_PRINCIPAL_DENOMINATION', {
+      invalidValues: invalidPrincipal,
+      allowedValues: [...ALLOWED_PRINCIPAL_AMOUNTS],
+    });
+  }
+  const explicitPrincipalAmount = principalAmounts.reduce((sum, v) => sum + v, 0);
+
+  let amount = 0;
+  let interestDeducted = 0;
+  let principalDeducted = 0;
+  let interestExcess = 0;
+  let principalExcess = 0;
+  let excess = 0;
+
+  if (hasExplicitPrincipal) {
+    // Split mode: shape stamps pay `interest_outstanding`, dropdown amounts pay `principal_outstanding`.
+    amount = stampAmount + explicitPrincipalAmount;
+    interestDeducted = Math.min(stampAmount, interestOutstanding);
+    principalDeducted = Math.min(principalOutstanding, explicitPrincipalAmount);
+    interestExcess = Math.max(0, stampAmount - interestOutstanding);
+    principalExcess = Math.max(0, explicitPrincipalAmount - principalOutstanding);
+    excess = interestExcess + principalExcess;
+  } else {
+    // Legacy shape-only mode: interest first, remainder to principal.
+    amount = stampAmount;
+    interestDeducted = Math.min(amount, interestOutstanding);
+    const remainingAfterInterest = Math.max(0, amount - interestDeducted);
+    principalDeducted = Math.min(principalOutstanding, remainingAfterInterest);
+    excess = Math.max(0, amount - totalDue);
+  }
+
   const newInterestOutstanding = Math.max(0, interestOutstanding - interestDeducted);
   const newRemainingPrincipal = Math.max(0, principalOutstanding - principalDeducted);
   const newTotalOutstanding = newInterestOutstanding + newRemainingPrincipal;
-  const excess = Math.max(0, amount - totalDue);
 
   return {
     loan,
@@ -307,6 +345,7 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
     memberName: member.name,
     date,
     stamps,
+    principalAmounts,
     amount,
     details: {
       totalOutstanding,
@@ -325,12 +364,14 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
       newRemainingPrincipal,
       newTotalOutstanding,
       willBeFullyPaid: excess === 0 && newTotalOutstanding <= 0,
+      interestExcess,
+      principalExcess,
       excess,
     },
   };
 }
 
-/** Read-only "what would happen" for the repayment modal (interest_outstanding, remaining principal, waterfall split). */
+/** Read-only "what would happen" for the repayment modal (interest_outstanding, remaining principal, split). */
 export async function previewRepayment(db: Db, ctx: WriteCtx, input: RepaymentInput) {
   const p = await prepare(db, ctx, input, 'preview');
   return {
@@ -340,6 +381,7 @@ export async function previewRepayment(db: Db, ctx: WriteCtx, input: RepaymentIn
     memberName: p.memberName,
     date: p.date,
     stamps: p.stamps.map((s) => ({ shape: s.code, shapeName: s.name, value: s.value })),
+    principalAmounts: p.principalAmounts,
     amountPaid: p.amount,
     details: p.details,
     waterfall: p.waterfall,
@@ -351,7 +393,7 @@ export async function previewRepayment(db: Db, ctx: WriteCtx, input: RepaymentIn
 
 /**
  * Record a repayment atomically: fetches balances from `member_cycle`, clears
- * `interest_outstanding` first then principal (`total_outstanding - interest_outstanding`),
+ * `interest_outstanding` (via shape stamps) and `principal_outstanding` (`total_outstanding - interest_outstanding`),
  * writes audit rows (`repayments`, `repayment_stamps`, `ledger_entries`), and updates
  * `member_cycle` and `cycles` (adding both interest and principal to Cash in Box).
  * Idempotent per `clientId`. Run inside a single database transaction.
@@ -363,7 +405,23 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
   }
 
   const p = await prepare(tx, ctx, input, 'commit');
-  if (p.stamps.length === 0 || p.amount <= 0) throw unprocessable('Add at least one repayment stamp', 'NO_STAMPS');
+  if (p.amount <= 0 || (p.stamps.length === 0 && p.principalAmounts.length === 0)) {
+    throw unprocessable('Add at least one interest stamp or principal repayment entry', 'NO_STAMPS');
+  }
+  if (p.waterfall.interestExcess > 0) {
+    throw unprocessable('Interest payment exceeds interest outstanding for this member', 'OVERPAYMENT_INTEREST', {
+      interestPaid: p.stamps.reduce((s, st) => s + st.value, 0),
+      interestOutstanding: p.details.interestOutstanding,
+      excess: p.waterfall.interestExcess,
+    });
+  }
+  if (p.waterfall.principalExcess > 0) {
+    throw unprocessable('Principal payment exceeds principal outstanding for this member', 'OVERPAYMENT_PRINCIPAL', {
+      principalPaid: p.principalAmounts.reduce((s, v) => s + v, 0),
+      principalOutstanding: p.details.principalOutstanding,
+      excess: p.waterfall.principalExcess,
+    });
+  }
   if (p.waterfall.excess > 0) {
     throw unprocessable('Payment exceeds the outstanding balance for this member', 'OVERPAYMENT', {
       amountPaid: p.amount,
@@ -390,9 +448,11 @@ export async function createRepayment(tx: Db, ctx: WriteCtx, input: RepaymentInp
     })
     .returning();
 
-  await tx
-    .insert(repaymentStamps)
-    .values(p.stamps.map((s, i) => ({ repaymentId: repayment.id, shapeId: s.shapeId, value: s.value, position: i })));
+  if (p.stamps.length > 0) {
+    await tx
+      .insert(repaymentStamps)
+      .values(p.stamps.map((s, i) => ({ repaymentId: repayment.id, shapeId: s.shapeId, value: s.value, position: i })));
+  }
 
   // Audit status update on `loans` table when member's balance is cleared or linked loan reaches 0
   if (p.waterfall.willBeFullyPaid) {

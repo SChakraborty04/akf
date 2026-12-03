@@ -322,14 +322,16 @@ adminRoutes.post('/master/shg', async (c) => {
   // Support both nested structure ({ group, operator, cycle }) and flat structure
   const body = (rawBody.group || rawBody.operator || rawBody.cycle)
     ? {
-        ...rawBody.group,
+        ...rawBody,
+        ...(rawBody.group && typeof rawBody.group === 'object' ? rawBody.group : {}),
         operatorUsername: rawBody.operator?.username ?? rawBody.operatorUsername,
         operatorPassword: rawBody.operator?.password ?? rawBody.operatorPassword,
         operatorFullName: rawBody.operator?.fullName ?? rawBody.operatorFullName,
+        operatorRole: rawBody.operator?.role ?? rawBody.operatorRole,
         cycleNo: rawBody.cycle?.cycleNo ?? rawBody.cycleNo,
         startDate: rawBody.cycle?.startDate ?? rawBody.startDate ?? rawBody.group?.startDate ?? rawBody.cycleStart,
-        endDate: rawBody.cycle?.endDate ?? rawBody.endDate,
-        durationWeeks: rawBody.cycle?.durationWeeks ?? rawBody.durationWeeks,
+        endDate: rawBody.cycle?.endDate ?? rawBody.endDate ?? rawBody.group?.endDate,
+        durationWeeks: rawBody.cycle?.durationWeeks ?? rawBody.durationWeeks ?? rawBody.group?.durationWeeks,
       }
     : rawBody;
 
@@ -345,10 +347,19 @@ adminRoutes.post('/master/shg', async (c) => {
   if (startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
     throw unprocessable('Cycle startDate must be in YYYY-MM-DD format', 'INVALID_DATE');
   }
+  const endDate =
+    typeof body.endDate === 'string' && body.endDate.trim() ? body.endDate.trim() : undefined;
+  if (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    throw unprocessable('Cycle endDate must be in YYYY-MM-DD format', 'INVALID_DATE');
+  }
+  const rawDuration = Number(body.durationWeeks);
+  const durationWeeks = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : undefined;
   const rawMaxLoan = Number(body.maxLoanAmount);
   const maxLoanAmount = Number.isFinite(rawMaxLoan) && rawMaxLoan > 0 ? Math.round(rawMaxLoan) : undefined;
   const operatorUsername = typeof body.operatorUsername === 'string' ? body.operatorUsername.trim() : '';
   const operatorPassword = typeof body.operatorPassword === 'string' ? body.operatorPassword.trim() : '';
+  const operatorRole =
+    body.operatorRole === 'operator' || body.operatorRole === 'shg' ? body.operatorRole : undefined;
 
   if (!name) {
     throw unprocessable('SHG name is required', 'MISSING_FIELDS');
@@ -364,10 +375,13 @@ adminRoutes.post('/master/shg', async (c) => {
     village,
     tola,
     startDate,
+    endDate,
+    durationWeeks,
     maxLoanAmount,
     operatorUsername: operatorUsername || undefined,
     operatorPassword: operatorPassword || undefined,
     operatorFullName: typeof body.operatorFullName === 'string' && body.operatorFullName.trim() ? body.operatorFullName.trim() : undefined,
+    operatorRole,
   };
 
   const result = await c.var.tx((tx) => createAdminGroup(tx, payload));
@@ -382,7 +396,8 @@ adminRoutes.patch('/master/shg/:id', async (c) => {
 
 adminRoutes.delete('/master/shg/:id', requireAdmin, async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  const confirmName = typeof body?.confirmName === 'string' ? body.confirmName : undefined;
+  const confirmName =
+    typeof body?.confirmName === 'string' ? body.confirmName : c.req.query('confirmName');
   const result = await c.var.tx((tx) => deleteAdminGroup(tx, c.req.param('id'), confirmName));
   return ok(c, result);
 });

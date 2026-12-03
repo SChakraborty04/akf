@@ -14,6 +14,14 @@ import {
 } from '../services/repayments.service';
 
 const stampRef = z.object({ shape: z.string().trim().min(1).max(40) });
+const principalAmountOption = z.union([
+  z.literal(100),
+  z.literal(200),
+  z.literal(500),
+  z.literal(1000),
+  z.literal(5000),
+  z.literal(10000),
+]);
 
 const repaymentBody = z
   .object({
@@ -21,14 +29,19 @@ const repaymentBody = z
     memberId: z.uuid().optional(),
     date: ymdSchema.optional(),
     clientId: z.uuid().optional(),
-    /** Shape codes, one per stamp; each is worth shape value x group repayment rate (2%). */
-    stamps: z.array(stampRef).min(1).max(100),
+    /** Shape codes for interest repayment; each is worth shape value x group repayment rate (2%). */
+    stamps: z.array(stampRef).max(100).optional().default([]),
+    /** Principal repayment dropdown denominations (100, 200, 500, 1000, 5000, 10000). */
+    principalAmounts: z.array(principalAmountOption).max(100).optional(),
   })
   .refine((d) => Boolean(d.memberId || d.loanId), {
     message: 'Either memberId or loanId is required',
+  })
+  .refine((d) => (d.stamps?.length ?? 0) > 0 || (d.principalAmounts?.length ?? 0) > 0, {
+    message: 'Add at least one interest stamp or principal repayment entry',
   });
 
-// Preview is allowed with no stamps yet (to show unpaid interest / remaining principal).
+// Preview is allowed with no stamps or principal entries yet (to show unpaid interest / remaining principal).
 const previewBody = z
   .object({
     loanId: z.uuid().optional(),
@@ -36,6 +49,7 @@ const previewBody = z
     date: ymdSchema.optional(),
     clientId: z.uuid().optional(),
     stamps: z.array(stampRef).max(100).optional(),
+    principalAmounts: z.array(principalAmountOption).max(100).optional(),
   })
   .refine((d) => Boolean(d.memberId || d.loanId), {
     message: 'Either memberId or loanId is required',
