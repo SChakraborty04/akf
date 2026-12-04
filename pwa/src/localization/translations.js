@@ -17,6 +17,7 @@ export const translations = {
     navDeposits: "Deposits",
     navLoans: "Loans",
     navRepayments: "Repayments",
+    navLedger: "Ledger",
     navProfile: "Members",
     navMembers: "Members",
 
@@ -349,7 +350,22 @@ export const translations = {
     errInterestOverpaymentExceeded: "Interest payment exceeds unpaid interest ({limit})",
     errPrincipalOverpaymentExceeded: "Principal payment exceeds remaining principal ({limit})",
     interestOverpaymentWarning: "Interest payment exceeds interest due by {excess}",
-    principalOverpaymentWarning: "Principal payment exceeds remaining principal by {excess}"
+    principalOverpaymentWarning: "Principal payment exceeds remaining principal by {excess}",
+    weeklyLedgerSubtitle: "Week-wise SHG Register & Member Distribution",
+    backToWeeks: "Back to All Weeks",
+    searchMemberPlaceholder: "Search member name or HH#...",
+    boxBalanceLabel: "Box Cash",
+    viewMemberDistribution: "View Member Distribution",
+    activeMembersLabel: "active",
+    totalMembersLabel: "members",
+    sortNewest: "Newest First",
+    sortChronological: "Week 1 First",
+    cycleBaselineFallbackNote: "Current cycle member balances (no weekly entries recorded yet)",
+    memberDistributionTitle: "Member-wise Distribution",
+    stampsShort: "st.",
+    pwaEntryDisabledBadge: "50-Wk Lock",
+    cycleEndedEntryDisabledBanner: "50-week cycle period has ended. All PWA data entries are disabled until an admin updates or starts a new cycle.",
+    errCycleEndedEntryDisabled: "50-week cycle limit reached. Entries for deposits, loans, and repayments are disabled after week 50."
   },
   hi: {
     // App & Header
@@ -369,6 +385,7 @@ export const translations = {
     navDeposits: "बचत",
     navLoans: "ऋण",
     navRepayments: "ऋण वापसी",
+    navLedger: "बहीखाता",
     navProfile: "सदस्य",
     navMembers: "सदस्य",
 
@@ -701,6 +718,21 @@ export const translations = {
     errInterestOverpaymentExceeded: "ब्याज भुगतान बकाया ब्याज ({limit}) से अधिक नहीं हो सकता",
     errPrincipalOverpaymentExceeded: "मूलधन भुगतान शेष मूलधन ({limit}) से अधिक नहीं हो सकता",
     interestOverpaymentWarning: "ब्याज भुगतान देय ब्याज से {excess} अधिक है",
-    principalOverpaymentWarning: "मूलधन भुगतान शेष मूलधन से {excess} अधिक है"
+    principalOverpaymentWarning: "मूलधन भुगतान शेष मूलधन से {excess} अधिक है",
+    weeklyLedgerSubtitle: "साप्ताहिक समूह खाता एवं सदस्यवार विवरण",
+    backToWeeks: "सभी सप्ताह पर वापस जाएं",
+    searchMemberPlaceholder: "सदस्य का नाम या HH संख्या खोजें...",
+    boxBalanceLabel: "बॉक्स नकद",
+    viewMemberDistribution: "सदस्यवार विवरण देखें",
+    activeMembersLabel: "सक्रिय",
+    totalMembersLabel: "सदस्य",
+    sortNewest: "नवीनतम पहले",
+    sortChronological: "सप्ताह 1 पहले",
+    cycleBaselineFallbackNote: "वर्तमान चक्र के सदस्य शेष दिखाए जा रहे हैं (अभी कोई साप्ताहिक प्रविष्टि दर्ज नहीं है)",
+    memberDistributionTitle: "सदस्यवार विवरण",
+    stampsShort: "स्ट.",
+    pwaEntryDisabledBadge: "50-सप्ताह बंद",
+    cycleEndedEntryDisabledBanner: "50 सप्ताह की चक्र अवधि समाप्त हो चुकी है। एडमिन द्वारा अगले चक्र की व्यवस्था होने तक PWA में सभी नई प्रविष्टियाँ बंद हैं।",
+    errCycleEndedEntryDisabled: "50 सप्ताह की सीमा पूरी हो चुकी है। 50वें सप्ताह के बाद बचत, ऋण या अदायगी दर्ज करना बंद है।"
   }
 };

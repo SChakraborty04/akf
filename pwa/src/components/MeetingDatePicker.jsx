@@ -55,6 +55,8 @@ export default function MeetingDatePicker({
   mode = 'deposit',
   depositedWeeks = null,
   depositsPaused = false,
+  entryDisabled = false,
+  maxAllowedDate = null,
   compact = false,
 }) {
   const { language, t } = useLanguage();
@@ -129,9 +131,13 @@ export default function MeetingDatePicker({
       mode,
       depositedWeeks,
       depositsPaused,
+      entryDisabled,
+      maxAllowedDate,
     });
     if (!check.allowed) {
-      if (check.reason === 'future') {
+      if (check.reason === 'cycleEnded') {
+        toast.error(t('errCycleEndedEntryDisabled'));
+      } else if (check.reason === 'future') {
         toast.error(t('errFutureDate'));
       } else if (check.reason === 'depositsPaused') {
         toast.error(t('errDepositsPausedCycleEnd'));
@@ -152,6 +158,10 @@ export default function MeetingDatePicker({
   };
 
   const handleSelectLatest = () => {
+    if (entryDisabled) {
+      toast.error(t('errCycleEndedEntryDisabled'));
+      return;
+    }
     if (mode === 'deposit' && depositsPaused) {
       toast.error(t('errDepositsPausedCycleEnd'));
       return;
@@ -159,14 +169,19 @@ export default function MeetingDatePicker({
     const latest = getLatestAllowedMeetingDate(meetingDay, todayYMD, {
       mode,
       depositedWeeks,
+      maxAllowedDate,
     });
     const check = isDateAllowedForMeeting(latest, meetingDay, todayYMD, {
       mode,
       depositedWeeks,
       depositsPaused,
+      entryDisabled,
+      maxAllowedDate,
     });
     if (!check.allowed) {
-      toast.error(t('errWeekAlreadyDeposited'));
+      toast.error(
+        check.reason === 'cycleEnded' ? t('errCycleEndedEntryDisabled') : t('errWeekAlreadyDeposited'),
+      );
       return;
     }
     onChange(latest);
@@ -194,6 +209,8 @@ export default function MeetingDatePicker({
         mode,
         depositedWeeks,
         depositsPaused,
+        entryDisabled,
+        maxAllowedDate,
       });
       const cellWeekStart = getMondayOfWeekYMD(ymd);
       cells.push({
@@ -207,7 +224,7 @@ export default function MeetingDatePicker({
       });
     }
     return cells;
-  }, [viewYear, viewMonth, meetingDay, todayYMD, value, mode, depositedWeeks, depositsPaused, currentWeekStart]);
+  }, [viewYear, viewMonth, meetingDay, todayYMD, value, mode, depositedWeeks, depositsPaused, entryDisabled, maxAllowedDate, currentWeekStart]);
 
   const monthTitle = new Date(viewYear, viewMonth, 1).toLocaleDateString(
     language === 'hi' ? 'hi-IN' : 'en-IN',
@@ -329,7 +346,9 @@ export default function MeetingDatePicker({
 
                   if (!cell.allowed) {
                     const disabledTitle =
-                      cell.reason === 'weekAlreadyDeposited'
+                      cell.reason === 'cycleEnded'
+                        ? t('pwaEntryDisabledBadge')
+                        : cell.reason === 'weekAlreadyDeposited'
                         ? t('weekDepositedHint')
                         : cell.reason === 'depositsPaused'
                         ? t('depositsPausedBadge')

@@ -214,8 +214,8 @@ export async function seedBaseData(db: Db, opts: SeedOptions) {
     groupId: g2.id,
     cycleNo: 1,
     startDate: '2026-02-01',
-    endDate: '2027-01-31',
-    durationWeeks: 52,
+    endDate: '2027-01-10',
+    durationWeeks: 50,
     isCurrent: true,
   });
   await db.insert(loanShapes).values(DEFAULT_SHAPES.map((s) => ({ ...s, groupId: g2.id })));

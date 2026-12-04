@@ -1,10 +1,10 @@
 import React, { useState, useMemo } from 'react';
-import { RotateCcw, Plus, Calendar, User } from 'lucide-react';
+import { RotateCcw, Plus, Calendar, User, Lock } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useData } from '../context/DataContext';
 import { filterByDateRange, calculateLoanDetails } from '../utils/calculations';
 import { formatCurrency, formatDate } from '../utils/formatters';
-import { groupItemsByWeek } from '../utils/dates';
+import { groupItemsByWeek, getCycleEndState } from '../utils/dates';
 import DateRangeFilter from '../components/DateRangeFilter';
 import QuickActionModal from '../components/QuickActionModal';
 import ShapeIcon, { getShapeMeta, getLocalizedShapeName } from '../components/ShapeIcon';
@@ -17,6 +17,10 @@ export default function Repayments() {
   const { language, t } = useLanguage();
   const { deposits = [], repayments, loans, groupProfile = {}, members = [] } = useData();
   const toast = useToast();
+  const cycleEndState = useMemo(
+    () => getCycleEndState(groupProfile, deposits),
+    [groupProfile, deposits],
+  );
 
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -164,6 +168,13 @@ export default function Repayments() {
         </span>
       </div>
 
+      {cycleEndState.entryDisabled && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-rose-950 shadow-xs">
+          <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <span className="text-xs font-semibold leading-snug">{t('cycleEndedEntryDisabledBanner')}</span>
+        </div>
+      )}
+
       {/* Weekly Visualization Card */}
       <WeeklyVisualization
         weeks={chartWeeks}
@@ -305,22 +316,34 @@ export default function Repayments() {
       {/* Floating Repayment Button - Fixed directly above bottom nav */}
       {!modalOpen && (
         <div className="fixed bottom-20 left-0 right-0 max-w-md mx-auto px-4 pointer-events-none z-20 flex justify-end">
-          <LoadingButton
-            type="button"
-            minLoaderMs={140}
-            onClick={() => {
-              if (members.length === 0) {
-                toast.error(t('noMembersWarning'));
-                return;
-              }
-              setModalOpen(true);
-              toast.success(`${t('loanRepayment')} — ${t('modalOpened')}`);
-            }}
-            className="pointer-events-auto bg-cyan-700 hover:bg-cyan-800 active:scale-95 text-white px-4 py-3 rounded-full shadow-2xl flex items-center space-x-2 transition-all border border-cyan-500 cursor-pointer"
-          >
-            <Plus className="w-5 h-5" />
-            <span className="text-xs font-bold pr-1">{t('loanRepayment')}</span>
-          </LoadingButton>
+          {cycleEndState.entryDisabled ? (
+            <LoadingButton
+              type="button"
+              minLoaderMs={120}
+              onClick={() => toast.error(t('errCycleEndedEntryDisabled'))}
+              className="pointer-events-auto bg-slate-300 text-slate-600 px-4 py-3 rounded-full shadow-lg flex items-center space-x-2 border border-slate-300 cursor-not-allowed opacity-90"
+            >
+              <Lock className="w-4 h-4" />
+              <span className="text-xs font-bold pr-1">{t('pwaEntryDisabledBadge')}</span>
+            </LoadingButton>
+          ) : (
+            <LoadingButton
+              type="button"
+              minLoaderMs={140}
+              onClick={() => {
+                if (members.length === 0) {
+                  toast.error(t('noMembersWarning'));
+                  return;
+                }
+                setModalOpen(true);
+                toast.success(`${t('loanRepayment')} — ${t('modalOpened')}`);
+              }}
+              className="pointer-events-auto bg-cyan-700 hover:bg-cyan-800 active:scale-95 text-white px-4 py-3 rounded-full shadow-2xl flex items-center space-x-2 transition-all border border-cyan-500 cursor-pointer"
+            >
+              <Plus className="w-5 h-5" />
+              <span className="text-xs font-bold pr-1">{t('loanRepayment')}</span>
+            </LoadingButton>
+          )}
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { processRepaymentWaterfall } from '../utils/calculations';
-import { getLocalTodayYMD } from '../utils/dates';
+import { getLocalTodayYMD, getCycleEndState } from '../utils/dates';
 import { api } from '../api/client';
 import { useAuth } from './AuthContext';
 
@@ -235,8 +235,20 @@ export function DataProvider({ children }) {
   // CRUD Actions (End-to-End API Connected with Offline Fallback)
   // -------------------------------------------------------------
 
+  const assertCycleOpen = (targetDate) => {
+    const lockState = getCycleEndState(dataRef.current.groupProfile, dataRef.current.deposits);
+    if (lockState.entryDisabled || (lockState.endWeekEnd && targetDate > lockState.endWeekEnd)) {
+      return '50-week cycle limit reached. PWA entries are disabled after week 50.';
+    }
+    return null;
+  };
+
   const addDeposit = async ({ date, note, memberDeposits, totalStamps, totalAmount, amount }) => {
     const depositDate = date || getLocalTodayYMD();
+    const lockError = assertCycleOpen(depositDate);
+    if (lockError) {
+      return { success: false, error: lockError };
+    }
     const finalAmount = Number(totalAmount ?? amount ?? 0);
     const finalStamps = Number(totalStamps ?? 0);
     const depositNote = note || 'Meeting Member Savings';
@@ -344,6 +356,10 @@ export function DataProvider({ children }) {
 
   const createLoan = async ({ memberId, memberName, principalAmount, date, stamps }) => {
     const loanDate = date || getLocalTodayYMD();
+    const lockError = assertCycleOpen(loanDate);
+    if (lockError) {
+      return { success: false, error: lockError };
+    }
     const loanPrincipal = Number(principalAmount);
     const member = dataRef.current.members.find((m) => m.id === memberId);
     const resolvedMemberName = memberName || member?.name || 'Member';
@@ -448,6 +464,10 @@ export function DataProvider({ children }) {
     principalAmounts,
   }) => {
     const repaymentDate = date || getLocalTodayYMD();
+    const lockError = assertCycleOpen(repaymentDate);
+    if (lockError) {
+      return { success: false, error: lockError };
+    }
     const current = dataRef.current;
     const targetLoan = loanId ? current.loans.find((l) => l.id === loanId) : null;
     const resolvedMemberId = memberId || targetLoan?.memberId;

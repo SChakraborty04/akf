@@ -18,7 +18,6 @@ const BADGE_CLASSES = {
 
 export default function WeekSectionHeader({
   weekNumber,
-  isPreCycle = false,
   weekStartYMD,
   weekEndYMD,
   totalAmount,
@@ -27,8 +26,7 @@ export default function WeekSectionHeader({
 }) {
   const { language, t } = useLanguage();
   const rangeStr = formatWeekDateRange(weekStartYMD, weekEndYMD, language);
-  const title =
-    isPreCycle || weekNumber == null ? t('preCycleLabel') : `${t('weekLabel')} ${weekNumber}`;
+  const title = `${t('weekLabel')} ${Math.max(1, Number(weekNumber ?? 1))}`;
 
   return (
     <div

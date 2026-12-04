@@ -1046,11 +1046,9 @@ export async function getShgWeeklyFinance(db: Db, groupId: string) {
     ].sort();
     const dateStr = nonRejectedDep?.date ?? allWeekDates[0] ?? weekInfo.weekStartYMD;
 
-    const weekNo =
-      weekInfo.isPreCycle || weekInfo.weekNumber === null
-        ? 'Pre'
-        : String(weekInfo.weekNumber).padStart(3, '0');
-    const weekIndex = weekInfo.isPreCycle || weekInfo.weekNumber === null ? 0 : weekInfo.weekNumber;
+    const weekNumber = Math.max(1, weekInfo.weekNumber ?? 1);
+    const weekNo = String(weekNumber).padStart(3, '0');
+    const weekIndex = weekNumber;
     const weekRangeDisplay = `${formatDisplayDate(weekInfo.weekStartYMD)} – ${formatDisplayDate(weekInfo.weekEndYMD)}`;
     const displayDate = formatDisplayDate(dateStr);
 

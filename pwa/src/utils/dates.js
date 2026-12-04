@@ -121,6 +121,8 @@ export function getDepositedWeekKeySet(deposits = []) {
   return set;
 }
 
+export const DEFAULT_CYCLE_WEEKS = 50;
+
 /**
  * Checks whether a YYYY-MM-DD date falls within the Mon-Sun week of cycleEnd.
  */
@@ -131,12 +133,41 @@ export function getCycleEndWeekBounds(cycleEnd) {
 }
 
 /**
- * Computes live cycle-end week and deposit-pause state from API cycle flags or local deposits.
+ * Resolves the effective cycle end week (Mon-Sun), capped at DEFAULT_CYCLE_WEEKS (50 weeks)
+ * from the Monday of cycleStart's week, while honoring any earlier explicit cycleEnd.
+ */
+export function getEffectiveCycleEndWeek(cycleStart, cycleEnd, durationWeeks = DEFAULT_CYCLE_WEEKS) {
+  const parsedDuration = Math.round(Number(durationWeeks));
+  const cappedWeeks =
+    Number.isFinite(parsedDuration) && parsedDuration >= 1
+      ? Math.min(DEFAULT_CYCLE_WEEKS, parsedDuration)
+      : DEFAULT_CYCLE_WEEKS;
+
+  if (parseYMD(cycleStart)) {
+    const week1Monday = getMondayOfWeekYMD(cycleStart);
+    const cappedWeekStartYMD = addDaysYMD(week1Monday, (cappedWeeks - 1) * 7);
+    const cappedWeekEndYMD = addDaysYMD(cappedWeekStartYMD, 6);
+
+    const explicitEndWeek = getCycleEndWeekBounds(cycleEnd);
+    if (explicitEndWeek && explicitEndWeek.weekStartYMD < cappedWeekStartYMD) {
+      return explicitEndWeek;
+    }
+    return { weekStartYMD: cappedWeekStartYMD, weekEndYMD: cappedWeekEndYMD };
+  }
+
+  return getCycleEndWeekBounds(cycleEnd);
+}
+
+/**
+ * Computes live cycle-end week, deposit-pause, and post-Week-50 entry lock state
+ * from API cycle flags or local cycle bounds/deposits.
  */
 export function getCycleEndState(groupProfile, deposits = [], todayYMD = getLocalTodayYMD()) {
   const cycle = groupProfile?.cycle;
+  const cycleStart = cycle?.startDate || groupProfile?.cycleStart || null;
   const cycleEnd = cycle?.endDate || groupProfile?.cycleEnd || null;
-  const endWeek = getCycleEndWeekBounds(cycleEnd);
+  const durationWeeks = cycle?.durationWeeks || groupProfile?.cycleWeek || DEFAULT_CYCLE_WEEKS;
+  const endWeek = getEffectiveCycleEndWeek(cycleStart, cycleEnd, durationWeeks);
 
   const hasCycleEndDepositLocal = Boolean(
     endWeek &&
@@ -148,21 +179,29 @@ export function getCycleEndState(groupProfile, deposits = [], todayYMD = getLoca
           d.date <= endWeek.weekEndYMD,
       ),
   );
+  const isPastCycleEnd = Boolean(
+    cycle?.isPastCycleEnd || (endWeek && todayYMD > endWeek.weekEndYMD),
+  );
+  const entryDisabled = Boolean(cycle?.pwaEntryDisabled || isPastCycleEnd);
   const hasCycleEndDeposit = Boolean(cycle?.hasCycleEndDeposit || hasCycleEndDepositLocal);
   const isCycleEndWeek = Boolean(
-    cycle?.isCycleEndWeek ||
-      (endWeek && todayYMD >= endWeek.weekStartYMD && todayYMD <= endWeek.weekEndYMD),
+    !isPastCycleEnd &&
+      (cycle?.isCycleEndWeek ||
+        (endWeek && todayYMD >= endWeek.weekStartYMD && todayYMD <= endWeek.weekEndYMD)),
   );
   const depositsPaused = Boolean(
     cycle?.depositsPaused ||
+      isPastCycleEnd ||
       (endWeek && todayYMD >= endWeek.weekStartYMD && hasCycleEndDeposit),
   );
 
   return {
-    cycleEnd,
+    cycleEnd: endWeek?.weekEndYMD ?? cycleEnd,
     endWeekStart: endWeek?.weekStartYMD ?? null,
     endWeekEnd: endWeek?.weekEndYMD ?? null,
     isCycleEndWeek,
+    isPastCycleEnd,
+    entryDisabled,
     hasCycleEndDeposit,
     depositsPaused,
   };
@@ -171,10 +210,11 @@ export function getCycleEndState(groupProfile, deposits = [], todayYMD = getLoca
 /**
  * Validates whether `ymd` is allowed for recording a transaction:
  * 1. Must be a valid 'YYYY-MM-DD' date
- * 2. Must not be in the future (ymd <= todayYMD)
- * 3. Flexible weekly meeting: any non-future day in the week is open if a holiday/postponement
+ * 2. Must not be past the 50-week cycle limit (`entryDisabled` or `ymd > maxAllowedDate`)
+ * 3. Must not be in the future (ymd <= todayYMD)
+ * 4. Flexible weekly meeting: any non-future day in the week is open if a holiday/postponement
  *    moved the meeting away from the usual weekday.
- * 4. For deposit mode: enforces at most ONE deposit per calendar week (Mon-Sun),
+ * 5. For deposit mode: enforces at most ONE deposit per calendar week (Mon-Sun),
  *    and blocks all deposits once the cycle-end week deposit has been submitted.
  */
 export function isDateAllowedForMeeting(
@@ -187,11 +227,17 @@ export function isDateAllowedForMeeting(
     mode = 'deposit',
     depositedWeeks = null,
     depositsPaused = false,
+    entryDisabled = false,
+    maxAllowedDate = null,
   } = options;
 
   const dt = parseYMD(ymd);
   if (!dt) return { allowed: false, reason: 'invalid' };
+  if (entryDisabled) return { allowed: false, reason: 'cycleEnded' };
   if (ymd > todayYMD) return { allowed: false, reason: 'future' };
+  if (maxAllowedDate && ymd > maxAllowedDate) {
+    return { allowed: false, reason: 'cycleEnded' };
+  }
 
   if (mode === 'deposit') {
     if (depositsPaused) {
@@ -206,7 +252,7 @@ export function isDateAllowedForMeeting(
 }
 
 /**
- * Returns the most recent allowed meeting date <= todayYMD.
+ * Returns the most recent allowed meeting date <= todayYMD (and <= maxAllowedDate if set).
  * Prefers today's date when the current week is open for deposits, or the scheduled
  * meeting day / today when recording loans/repayments.
  */
@@ -215,13 +261,15 @@ export function getLatestAllowedMeetingDate(
   todayYMD = getLocalTodayYMD(),
   options = {},
 ) {
-  const { mode = 'deposit', depositedWeeks = null } = options;
-  const currentWeekStart = getMondayOfWeekYMD(todayYMD);
+  const { mode = 'deposit', depositedWeeks = null, maxAllowedDate = null } = options;
+  const upperBound =
+    maxAllowedDate && maxAllowedDate < todayYMD ? maxAllowedDate : todayYMD;
+  const currentWeekStart = getMondayOfWeekYMD(upperBound);
 
-  // If current week doesn't already have a deposit (or not deposit mode), default to today
+  // If current week doesn't already have a deposit (or not deposit mode), default to upperBound
   // so postponed meetings within the current week can be entered right away.
   if (mode !== 'deposit' || !depositedWeeks || !depositedWeeks.has(currentWeekStart)) {
-    return todayYMD;
+    return upperBound;
   }
 
   // Otherwise step back week-by-week to find the latest un-deposited week's meeting day (max 12 weeks)
@@ -232,12 +280,12 @@ export function getLatestAllowedMeetingDate(
       if (targetWeekday !== null) {
         const offset = (targetWeekday - 1 + 7) % 7;
         const candidate = addDaysYMD(wkMon, offset);
-        if (candidate <= todayYMD) return candidate;
+        if (candidate <= upperBound) return candidate;
       }
       return wkMon;
     }
   }
-  return todayYMD;
+  return upperBound;
 }
 
 /**
@@ -284,13 +332,19 @@ export function getFirstMondayOnOrAfterYMD(ymd) {
 
 /**
  * Resolves the Week-1 Monday anchor date:
- * prefers first Monday on/after group cycleStart, otherwise Monday of the earliest record date.
+ * prefers Monday of group cycleStart's week, or the earliest transaction week Monday
+ * if transactions pre-date cycleStart, otherwise Monday of today.
  */
 export function resolveCycleAnchorDate(cycleStart, fallbackDates = []) {
-  if (parseYMD(cycleStart)) {
-    return getFirstMondayOnOrAfterYMD(cycleStart);
-  }
   const validDates = fallbackDates.filter((d) => Boolean(parseYMD(d))).sort();
+  if (parseYMD(cycleStart)) {
+    const startMonday = getMondayOfWeekYMD(cycleStart);
+    if (validDates.length > 0) {
+      const earliestMonday = getMondayOfWeekYMD(validDates[0]);
+      if (earliestMonday < startMonday) return earliestMonday;
+    }
+    return startMonday;
+  }
   if (validDates.length > 0) {
     return getMondayOfWeekYMD(validDates[0]);
   }
@@ -299,26 +353,17 @@ export function resolveCycleAnchorDate(cycleStart, fallbackDates = []) {
 
 /**
  * Computes Monday-aligned cycle week number and date range for a given 'YYYY-MM-DD' date.
- * Never produces negative week numbers; dates prior to Week 1 Monday are marked isPreCycle.
+ * Always produces 1-based week numbers (never Pre-Cycle).
  */
 export function getWeekInfoForDate(ymd, cycleStart, fallbackDates = []) {
-  const week1Monday = resolveCycleAnchorDate(cycleStart, fallbackDates);
+  const allFallback = parseYMD(ymd) ? [...fallbackDates, ymd] : fallbackDates;
+  const week1Monday = resolveCycleAnchorDate(cycleStart, allFallback);
   const safeYmd = parseYMD(ymd) ? ymd : week1Monday;
   const weekStartYMD = getMondayOfWeekYMD(safeYmd);
   const weekEndYMD = addDaysYMD(weekStartYMD, 6);
   const diff = diffDaysYMD(weekStartYMD, week1Monday);
+  const weekNumber = Math.max(1, Math.floor(diff / 7) + 1);
 
-  if (diff < 0) {
-    return {
-      weekKey: weekStartYMD,
-      weekNumber: null,
-      isPreCycle: true,
-      weekStartYMD,
-      weekEndYMD,
-    };
-  }
-
-  const weekNumber = Math.floor(diff / 7) + 1;
   return {
     weekKey: weekStartYMD,
     weekNumber,

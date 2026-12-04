@@ -1,8 +1,8 @@
 import { and, asc, count, desc, eq, gte, lte, ne } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { cycles, deposits, groups, loanShapes, members } from '../db/schema';
-import { currentCycleWeek, getWeekRangeYMD } from '../lib/dates';
-import { notFound } from '../lib/errors';
+import { DEFAULT_CYCLE_WEEKS, currentCycleWeek, getEffectiveCycleEndWeek } from '../lib/dates';
+import { notFound, unprocessable } from '../lib/errors';
 import { repaymentStampValue } from '../lib/interest';
 
 export type GroupRow = typeof groups.$inferSelect;
@@ -27,26 +27,48 @@ export async function getCurrentCycle(db: Db, groupId: string): Promise<CycleRow
   return latest ?? null;
 }
 
+/**
+ * Blocks PWA data entry once the active cycle passes its 50th week (or explicit earlier endDate's week).
+ */
+export function assertCycleOpenForPwaEntry(cycle: CycleRow | null, today: string, targetDate: string) {
+  if (!cycle) return;
+  const endWeek = getEffectiveCycleEndWeek(cycle.startDate, cycle.endDate, cycle.durationWeeks);
+  if (today > endWeek.weekEndYMD || targetDate > endWeek.weekEndYMD) {
+    throw unprocessable(
+      'This cycle has completed 50 weeks. PWA data entry is disabled until the admin updates the cycle.',
+      'CYCLE_LIMIT_REACHED',
+      {
+        cycleEnd: cycle.endDate,
+        cycleEndWeekStart: endWeek.weekStartYMD,
+        cycleEndWeekEnd: endWeek.weekEndYMD,
+        durationWeeks: Math.min(DEFAULT_CYCLE_WEEKS, Math.max(1, cycle.durationWeeks)),
+      },
+    );
+  }
+}
+
 export function serializeCycle(cycle: CycleRow | null, today: string, hasCycleEndDeposit = false) {
   if (!cycle) return null;
-  const endWeek = cycle.endDate ? getWeekRangeYMD(cycle.endDate) : null;
-  const isCycleEndWeek = Boolean(
-    endWeek && today >= endWeek.weekStartYMD && today <= endWeek.weekEndYMD,
-  );
-  const depositsPaused = Boolean(endWeek && hasCycleEndDeposit && today >= endWeek.weekStartYMD);
+  const endWeek = getEffectiveCycleEndWeek(cycle.startDate, cycle.endDate, cycle.durationWeeks);
+  const isPastCycleEnd = today > endWeek.weekEndYMD;
+  const isCycleEndWeek = !isPastCycleEnd && today >= endWeek.weekStartYMD && today <= endWeek.weekEndYMD;
+  const depositsPaused = isPastCycleEnd || (hasCycleEndDeposit && today >= endWeek.weekStartYMD);
   return {
     id: cycle.id,
     cycleNo: cycle.cycleNo,
     startDate: cycle.startDate,
     endDate: cycle.endDate,
     durationWeeks: cycle.durationWeeks,
+    effectiveMaxWeeks: Math.min(DEFAULT_CYCLE_WEEKS, Math.max(1, cycle.durationWeeks)),
     currentWeek: currentCycleWeek(cycle.startDate, cycle.durationWeeks, today),
     isCurrent: cycle.isCurrent,
     isCycleEndWeek,
+    isPastCycleEnd,
+    pwaEntryDisabled: isPastCycleEnd,
     hasCycleEndDeposit,
     depositsPaused,
-    cycleEndWeekStart: endWeek?.weekStartYMD ?? null,
-    cycleEndWeekEnd: endWeek?.weekEndYMD ?? null,
+    cycleEndWeekStart: endWeek.weekStartYMD,
+    cycleEndWeekEnd: endWeek.weekEndYMD,
     totalDeposit: cycle.totalDeposit,
     totalStamps: cycle.totalStamps,
     totalNumberOfLoans: cycle.totalNumberOfLoans,
@@ -66,7 +88,7 @@ export function serializeCycle(cycle: CycleRow | null, today: string, hasCycleEn
 export async function getGroupProfile(db: Db, groupId: string, today: string) {
   const group = await getGroupRow(db, groupId);
   const cycle = await getCurrentCycle(db, groupId);
-  const endWeek = cycle?.endDate ? getWeekRangeYMD(cycle.endDate) : null;
+  const endWeek = cycle ? getEffectiveCycleEndWeek(cycle.startDate, cycle.endDate, cycle.durationWeeks) : null;
   const shouldCheckEndWeekDeposit = Boolean(endWeek && today >= endWeek.weekStartYMD);
 
   const [[{ value: memberCount }], endWeekDeps] = await Promise.all([

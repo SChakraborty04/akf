@@ -50,7 +50,8 @@ export type CycleWeekInfo = {
 
 /**
  * Computes Monday-aligned cycle week number & date range (Mon–Sun) for `ymd`.
- * Dates before Week 1 Monday are marked `isPreCycle: true` (never negative week numbers).
+ * Week 1 begins on the Monday of `cycleStart` (or the Monday of the earliest
+ * transaction in `fallbackDates` when earlier), so no Pre-Cycle bucket is produced.
  */
 export function getCycleWeekInfo(
   ymd: string,
@@ -59,32 +60,27 @@ export function getCycleWeekInfo(
 ): CycleWeekInfo {
   const isValidYmd = (s?: string | null): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
+  const validFallback = fallbackDates.filter(isValidYmd).sort();
   let week1Monday: string;
   if (isValidYmd(cycleStart)) {
-    week1Monday = getFirstMondayOnOrAfterYMD(cycleStart);
+    week1Monday = getMondayOfWeekYMD(cycleStart);
+    if (validFallback.length > 0) {
+      const earliestTxMonday = getMondayOfWeekYMD(validFallback[0]);
+      if (earliestTxMonday < week1Monday) week1Monday = earliestTxMonday;
+    }
   } else {
-    const valid = fallbackDates.filter(isValidYmd).sort();
-    week1Monday = valid.length > 0 ? getMondayOfWeekYMD(valid[0]) : getMondayOfWeekYMD(ymd);
+    week1Monday = validFallback.length > 0 ? getMondayOfWeekYMD(validFallback[0]) : getMondayOfWeekYMD(ymd);
   }
 
   const safeYmd = isValidYmd(ymd) ? ymd : week1Monday;
   const weekStartYMD = getMondayOfWeekYMD(safeYmd);
   const weekEndYMD = addDays(weekStartYMD, 6);
   const diff = diffDaysYMD(weekStartYMD, week1Monday);
-
-  if (diff < 0) {
-    return {
-      weekKey: weekStartYMD,
-      weekNumber: null,
-      isPreCycle: true,
-      weekStartYMD,
-      weekEndYMD,
-    };
-  }
+  const weekNumber = Math.max(1, Math.floor(diff / 7) + 1);
 
   return {
     weekKey: weekStartYMD,
-    weekNumber: Math.floor(diff / 7) + 1,
+    weekNumber,
     isPreCycle: false,
     weekStartYMD,
     weekEndYMD,
@@ -105,11 +101,40 @@ export function getWeekRangeYMD(ymd: string): { weekStartYMD: string; weekEndYMD
   return { weekStartYMD, weekEndYMD: addDays(weekStartYMD, 6) };
 }
 
+/** Standard & maximum weeks per SHG savings/lending cycle before PWA entry locks. */
+export const DEFAULT_CYCLE_WEEKS = 50;
+
+/**
+ * Computes the effective final calendar week (Mon–Sun) for a cycle,
+ * capped at `min(50, durationWeeks)` weeks from `startDate`'s Monday and
+ * also honoring any earlier explicit `endDate`.
+ */
+export function getEffectiveCycleEndWeek(
+  startDate: string,
+  endDate?: string | null,
+  durationWeeks = DEFAULT_CYCLE_WEEKS,
+): { weekStartYMD: string; weekEndYMD: string } {
+  const safeDuration = Number.isFinite(durationWeeks) && durationWeeks > 0 ? Math.round(durationWeeks) : DEFAULT_CYCLE_WEEKS;
+  const cappedWeeks = Math.min(DEFAULT_CYCLE_WEEKS, Math.max(1, safeDuration));
+  const week1Monday = getMondayOfWeekYMD(startDate);
+  const capEndDate = addDays(week1Monday, cappedWeeks * 7 - 1);
+  const capWeek = getWeekRangeYMD(capEndDate);
+  if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    const explicitWeek = getWeekRangeYMD(endDate);
+    if (explicitWeek.weekEndYMD < capWeek.weekEndYMD) {
+      return explicitWeek;
+    }
+  }
+  return capWeek;
+}
+
 /** Whole weeks (1-based, Monday-aligned) elapsed in a cycle as of `today`, clamped to [0, durationWeeks]. */
 export function currentCycleWeek(startDate: string, durationWeeks: number, today: string): number {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(startDate) && today < getMondayOfWeekYMD(startDate)) {
+    return 0;
+  }
   const info = getCycleWeekInfo(today, startDate);
-  if (info.isPreCycle || info.weekNumber === null) return 0;
-  return Math.min(durationWeeks, info.weekNumber);
+  return Math.min(durationWeeks, info.weekNumber ?? 1);
 }
 
 /**

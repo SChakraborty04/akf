@@ -12,6 +12,7 @@ import {
   AlertTriangle,
   RefreshCw,
   Banknote,
+  Lock,
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useData } from '../context/DataContext';
@@ -79,6 +80,10 @@ export default function Dashboard() {
         };
 
   const openAction = (mode, label) => {
+    if (entryDisabled) {
+      toast.error(t('errCycleEndedEntryDisabled'));
+      return;
+    }
     if (members.length === 0) {
       toast.error(t('noMembersWarning'));
       return;
@@ -97,15 +102,16 @@ export default function Dashboard() {
   const currentWeekInfo = groupProfile.cycleStart
     ? getWeekInfoForDate(todayYMD, groupProfile.cycleStart)
     : null;
+  const cycleEndState = getCycleEndState(groupProfile, deposits, todayYMD);
+  const { depositsPaused, isCycleEndWeek, entryDisabled, cycleEnd: effectiveCycleEnd } = cycleEndState;
+  const resolvedCycleEnd = effectiveCycleEnd || groupProfile.cycleEnd;
+  const resolvedCycleWeeks = Math.min(50, Number(groupProfile.cycleWeek || 50));
   const cycleDateRangeText =
-    groupProfile.cycleStart && groupProfile.cycleEnd
-      ? formatWeekDateRange(groupProfile.cycleStart, groupProfile.cycleEnd, language)
+    groupProfile.cycleStart && resolvedCycleEnd
+      ? formatWeekDateRange(groupProfile.cycleStart, resolvedCycleEnd, language)
       : null;
 
   const resolvedAddress = formatFullShgAddress(groupProfile, t);
-
-  const cycleEndState = getCycleEndState(groupProfile, deposits, todayYMD);
-  const { depositsPaused, isCycleEndWeek } = cycleEndState;
 
   const meetingDayDisplay =
     getMeetingDayLabel(groupProfile.meetingDay, language) ||
@@ -167,7 +173,14 @@ export default function Dashboard() {
           )}
         </div>
 
-        {depositsPaused && (
+        {entryDisabled ? (
+          <div className="mb-3 bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-rose-950 shadow-xs">
+            <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <p className="text-xs font-semibold leading-snug">
+              {t('cycleEndedEntryDisabledBanner')}
+            </p>
+          </div>
+        ) : depositsPaused && (
           <div className="mb-3 bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex items-center justify-between gap-3 text-amber-950 shadow-xs">
             <div className="flex items-start gap-2.5 min-w-0">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -188,20 +201,30 @@ export default function Dashboard() {
         )}
 
         <div className="grid grid-cols-3 gap-2.5">
-          {/* 1. Add Deposit (paused once cycle-end week deposit is submitted) */}
-          {depositsPaused ? (
+          {/* 1. Add Deposit (disabled after Week 50 or once Week 50 deposit is submitted) */}
+          {entryDisabled || depositsPaused ? (
             <LoadingButton
-              onClick={() => toast.info(t('errDepositsPausedCycleEnd'))}
+              onClick={() =>
+                toast.error(
+                  entryDisabled ? t('errCycleEndedEntryDisabled') : t('errDepositsPausedCycleEnd'),
+                )
+              }
               className="flex flex-col items-center justify-center p-3 bg-slate-100 text-slate-400 rounded-2xl border border-slate-200 shadow-xs text-center cursor-not-allowed gap-1.5 opacity-75"
             >
               <div className="p-2.5 bg-slate-200 text-slate-400 rounded-xl">
-                <PiggyBank className="w-5 h-5" />
+                {entryDisabled ? <Lock className="w-5 h-5" /> : <PiggyBank className="w-5 h-5" />}
               </div>
               <span className="text-xs font-bold text-slate-500 leading-tight">
                 {t('addDeposit')}
               </span>
-              <span className="text-[9px] font-extrabold uppercase tracking-tight bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded-full border border-amber-200">
-                {t('depositsPausedBadge')}
+              <span
+                className={`text-[9px] font-extrabold uppercase tracking-tight px-1.5 py-0.5 rounded-full border ${
+                  entryDisabled
+                    ? 'bg-rose-100 text-rose-800 border-rose-200'
+                    : 'bg-amber-100 text-amber-800 border-amber-200'
+                }`}
+              >
+                {entryDisabled ? t('pwaEntryDisabledBadge') : t('depositsPausedBadge')}
               </span>
             </LoadingButton>
           ) : (
@@ -220,32 +243,66 @@ export default function Dashboard() {
           )}
 
           {/* 2. Create Loan */}
-          <LoadingButton
-            onClick={() => openAction('loan', t('createLoan'))}
-            spinnerClassName="w-4 h-4 text-amber-700"
-            className="flex flex-col items-center justify-center p-3 bg-white hover:bg-amber-50/50 active:scale-95 text-slate-800 rounded-2xl border border-slate-200 shadow-xs transition-all text-center group cursor-pointer gap-1.5"
-          >
-            <div className="p-2.5 bg-amber-100/70 text-amber-700 rounded-xl group-hover:scale-110 transition-transform">
-              <HandCoins className="w-5 h-5" />
-            </div>
-            <span className="text-xs font-bold text-slate-800 leading-tight">
-              {t('createLoan')}
-            </span>
-          </LoadingButton>
+          {entryDisabled ? (
+            <LoadingButton
+              onClick={() => toast.error(t('errCycleEndedEntryDisabled'))}
+              className="flex flex-col items-center justify-center p-3 bg-slate-100 text-slate-400 rounded-2xl border border-slate-200 shadow-xs text-center cursor-not-allowed gap-1.5 opacity-75"
+            >
+              <div className="p-2.5 bg-slate-200 text-slate-400 rounded-xl">
+                <Lock className="w-5 h-5" />
+              </div>
+              <span className="text-xs font-bold text-slate-500 leading-tight">
+                {t('createLoan')}
+              </span>
+              <span className="text-[9px] font-extrabold uppercase tracking-tight bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded-full border border-rose-200">
+                {t('pwaEntryDisabledBadge')}
+              </span>
+            </LoadingButton>
+          ) : (
+            <LoadingButton
+              onClick={() => openAction('loan', t('createLoan'))}
+              spinnerClassName="w-4 h-4 text-amber-700"
+              className="flex flex-col items-center justify-center p-3 bg-white hover:bg-amber-50/50 active:scale-95 text-slate-800 rounded-2xl border border-slate-200 shadow-xs transition-all text-center group cursor-pointer gap-1.5"
+            >
+              <div className="p-2.5 bg-amber-100/70 text-amber-700 rounded-xl group-hover:scale-110 transition-transform">
+                <HandCoins className="w-5 h-5" />
+              </div>
+              <span className="text-xs font-bold text-slate-800 leading-tight">
+                {t('createLoan')}
+              </span>
+            </LoadingButton>
+          )}
 
           {/* 3. Loan Repayment */}
-          <LoadingButton
-            onClick={() => openAction('repayment', t('loanRepayment'))}
-            spinnerClassName="w-4 h-4 text-cyan-700"
-            className="flex flex-col items-center justify-center p-3 bg-white hover:bg-cyan-50/50 active:scale-95 text-slate-800 rounded-2xl border border-slate-200 shadow-xs transition-all text-center group cursor-pointer gap-1.5"
-          >
-            <div className="p-2.5 bg-cyan-100/70 text-cyan-700 rounded-xl group-hover:scale-110 transition-transform">
-              <RotateCcw className="w-5 h-5" />
-            </div>
-            <span className="text-xs font-bold text-slate-800 leading-tight">
-              {t('loanRepayment')}
-            </span>
-          </LoadingButton>
+          {entryDisabled ? (
+            <LoadingButton
+              onClick={() => toast.error(t('errCycleEndedEntryDisabled'))}
+              className="flex flex-col items-center justify-center p-3 bg-slate-100 text-slate-400 rounded-2xl border border-slate-200 shadow-xs text-center cursor-not-allowed gap-1.5 opacity-75"
+            >
+              <div className="p-2.5 bg-slate-200 text-slate-400 rounded-xl">
+                <Lock className="w-5 h-5" />
+              </div>
+              <span className="text-xs font-bold text-slate-500 leading-tight">
+                {t('loanRepayment')}
+              </span>
+              <span className="text-[9px] font-extrabold uppercase tracking-tight bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded-full border border-rose-200">
+                {t('pwaEntryDisabledBadge')}
+              </span>
+            </LoadingButton>
+          ) : (
+            <LoadingButton
+              onClick={() => openAction('repayment', t('loanRepayment'))}
+              spinnerClassName="w-4 h-4 text-cyan-700"
+              className="flex flex-col items-center justify-center p-3 bg-white hover:bg-cyan-50/50 active:scale-95 text-slate-800 rounded-2xl border border-slate-200 shadow-xs transition-all text-center group cursor-pointer gap-1.5"
+            >
+              <div className="p-2.5 bg-cyan-100/70 text-cyan-700 rounded-xl group-hover:scale-110 transition-transform">
+                <RotateCcw className="w-5 h-5" />
+              </div>
+              <span className="text-xs font-bold text-slate-800 leading-tight">
+                {t('loanRepayment')}
+              </span>
+            </LoadingButton>
+          )}
         </div>
       </div>
 
@@ -330,13 +387,13 @@ export default function Dashboard() {
           <div className="py-2 flex justify-between items-center gap-2">
             <span className="text-slate-500 font-medium">{t('cycleEnd')}:</span>
             <span className="font-bold text-slate-800">
-              {groupProfile.cycleEnd ? formatDate(groupProfile.cycleEnd, language) : '--'}
+              {resolvedCycleEnd ? formatDate(resolvedCycleEnd, language) : '--'}
             </span>
           </div>
           <div className="py-2 flex justify-between items-center gap-2">
             <span className="text-slate-500 font-medium">{t('cycleWeek')}:</span>
             <span className="font-bold text-slate-800 text-right">
-              {groupProfile.cycleWeek || 50} {t('weeksUnit')}
+              {resolvedCycleWeeks} {t('weeksUnit')}
               {cycleDateRangeText && (
                 <span className="block text-[10px] font-semibold text-slate-500">
                   ({cycleDateRangeText})

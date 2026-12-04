@@ -6,7 +6,7 @@ import { notFound, unprocessable } from '../lib/errors';
 import { repaymentStampValue } from '../lib/interest';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import type { WriteCtx } from './deposits.service';
-import { getCurrentCycle, getGroupRow, type CycleRow } from './group.service';
+import { assertCycleOpenForPwaEntry, getCurrentCycle, getGroupRow, type CycleRow } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
 import { applyCycleDelta } from './cycle-totals.service';
 import { paidTotalsByLoan, totalsOf } from './loan-queries';
@@ -271,6 +271,9 @@ async function prepare(db: Db, ctx: WriteCtx, input: RepaymentInput, mode: 'prev
 
   const date = input.date ?? ctx.today;
   assertDateAllowed(date, ctx.today);
+  if (mode === 'commit') {
+    assertCycleOpenForPwaEntry(cycle, ctx.today, date);
+  }
   if (loan && date < loan.date) {
     throw unprocessable('Repayment date cannot be before the loan date', 'DATE_BEFORE_LOAN', { loanDate: loan.date });
   }

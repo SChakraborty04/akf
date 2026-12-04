@@ -50,14 +50,24 @@ function getWeekdayNameFromYMD(ymd: string): string {
   return WEEKDAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] || 'Monday';
 }
 
+const DEFAULT_CYCLE_WEEKS = 50;
+
 function addDaysYMD(ymd: string, days: number): string {
   const [y, m, d] = ymd.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
+function getMondayAlignedCycleEndDate(startDateYmd: string, durationWeeks: number): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDateYmd)) return '';
+  const [sy, sm, sd] = startDateYmd.split('-').map(Number);
+  const startDow = new Date(Date.UTC(sy, sm - 1, sd)).getUTCDay();
+  const week1Monday = addDaysYMD(startDateYmd, -((startDow + 6) % 7));
+  return addDaysYMD(week1Monday, Math.max(1, durationWeeks) * 7 - 1);
+}
+
 /**
  * Monday-aligned cycle week calculator matching backend `getCycleWeekInfo`.
- * Week 1 begins on the first Monday on or after `startDateYmd`.
+ * Week 1 begins on the Monday of `startDateYmd`'s calendar week.
  */
 function calculateCycleWeekFromStartDate(startDateYmd: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(startDateYmd)) {
@@ -66,8 +76,8 @@ function calculateCycleWeekFromStartDate(startDateYmd: string) {
   const today = getTodayIST();
   const [sy, sm, sd] = startDateYmd.split('-').map(Number);
   const startDow = new Date(Date.UTC(sy, sm - 1, sd)).getUTCDay();
-  const offsetToMonday = (1 - startDow + 7) % 7;
-  const week1Monday = addDaysYMD(startDateYmd, offsetToMonday);
+  const diffToStartMonday = (startDow + 6) % 7;
+  const week1Monday = addDaysYMD(startDateYmd, -diffToStartMonday);
 
   const [ty, tm, td] = today.split('-').map(Number);
   const todayDow = new Date(Date.UTC(ty, tm - 1, td)).getUTCDay();
@@ -78,10 +88,7 @@ function calculateCycleWeekFromStartDate(startDateYmd: string) {
   const w1Ms = Date.parse(`${week1Monday}T00:00:00Z`);
   const diffDays = Math.round((tMs - w1Ms) / 86400000);
 
-  if (diffDays < 0) {
-    return { weekNumber: null, isPreCycle: true, week1Monday };
-  }
-  return { weekNumber: Math.floor(diffDays / 7) + 1, isPreCycle: false, week1Monday };
+  return { weekNumber: Math.max(1, Math.floor(diffDays / 7) + 1), isPreCycle: false, week1Monday };
 }
 
 interface MasterPageProps {
@@ -205,7 +212,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
     maxStampsPerMember: 5,
     meetingDay: getWeekdayNameFromYMD(initialStartDate),
     cycleNo: 1,
-    durationWeeks: 52,
+    durationWeeks: DEFAULT_CYCLE_WEEKS,
     startDate: initialStartDate,
     operatorUsername: '',
     operatorPassword: '',
@@ -393,9 +400,9 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
       showNotification('error', 'Please choose a valid Cycle Start Date.');
       return;
     }
-    const parsedDurationWeeks = Math.round(Number(shgForm.durationWeeks) || 52);
-    if (parsedDurationWeeks < 1 || parsedDurationWeeks > 104) {
-      showNotification('error', 'Cycle Duration must be between 1 and 104 weeks.');
+    const parsedDurationWeeks = Math.round(Number(shgForm.durationWeeks) || DEFAULT_CYCLE_WEEKS);
+    if (parsedDurationWeeks < 1 || parsedDurationWeeks > DEFAULT_CYCLE_WEEKS) {
+      showNotification('error', `Cycle Duration must be between 1 and ${DEFAULT_CYCLE_WEEKS} weeks.`);
       return;
     }
     if (provisionOperatorWithShg && (!shgForm.operatorUsername.trim() || !shgForm.operatorPassword.trim())) {
@@ -405,7 +412,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
 
     const derivedMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
     const parsedCycleNo = Math.max(1, Math.round(Number(shgForm.cycleNo) || 1));
-    const derivedEndDate = addDaysYMD(shgForm.startDate, parsedDurationWeeks * 7 - 1);
+    const derivedEndDate = getMondayAlignedCycleEndDate(shgForm.startDate, parsedDurationWeeks);
     const parsedStampValue = Math.max(1, Math.round(Number(shgForm.stampValue) || defaultRules.stampValue));
     const parsedMaxStamps = Math.max(1, Math.round(Number(shgForm.maxStampsPerMember) || defaultRules.maxStampsPerMember));
 
@@ -495,7 +502,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
         maxStampsPerMember: defaultRules.maxStampsPerMember,
         meetingDay: getWeekdayNameFromYMD(resetDate),
         cycleNo: 1,
-        durationWeeks: 52,
+        durationWeeks: DEFAULT_CYCLE_WEEKS,
         startDate: resetDate,
         operatorUsername: '',
         operatorPassword: '',
@@ -971,10 +978,10 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
 
   const derivedShgMeetingDay = getWeekdayNameFromYMD(shgForm.startDate);
   const shgCycleWeekPreview = calculateCycleWeekFromStartDate(shgForm.startDate);
-  const derivedShgCycleEndDate =
-    shgForm.startDate && /^\d{4}-\d{2}-\d{2}$/.test(shgForm.startDate)
-      ? addDaysYMD(shgForm.startDate, Math.max(1, Math.min(104, Math.round(Number(shgForm.durationWeeks) || 52))) * 7 - 1)
-      : '';
+  const derivedShgCycleEndDate = getMondayAlignedCycleEndDate(
+    shgForm.startDate,
+    Math.max(1, Math.min(DEFAULT_CYCLE_WEEKS, Math.round(Number(shgForm.durationWeeks) || DEFAULT_CYCLE_WEEKS))),
+  );
 
   const editShgDistrictOptions = getCascadeDistricts(editShgModal.state);
   const editShgBlockOptions = getCascadeBlocks(editShgModal.state, editShgModal.district);
@@ -1834,7 +1841,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
                     Register New Self Help Group (SHG)
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Creates the SHG with full address hierarchy, initializes Cycle {shgForm.cycleNo || 1} ({shgForm.durationWeeks || 52} weeks) with zero baseline balances, and optionally provisions an SHG PWA login.
+                    Creates the SHG with full address hierarchy, initializes Cycle {shgForm.cycleNo || 1} ({shgForm.durationWeeks || DEFAULT_CYCLE_WEEKS} weeks) with zero baseline balances, and optionally provisions an SHG PWA login.
                   </p>
                 </div>
               </div>
@@ -2141,9 +2148,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
                       Meeting Day: {derivedShgMeetingDay}
                     </span>
                     <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                      {shgCycleWeekPreview.isPreCycle
-                        ? `Pre-Cycle (Wk 1 starts ${shgCycleWeekPreview.week1Monday})`
-                        : shgCycleWeekPreview.weekNumber !== null
+                      {shgCycleWeekPreview.weekNumber !== null
                         ? `Current Week: Week ${shgCycleWeekPreview.weekNumber}`
                         : 'Week —'}
                     </span>
@@ -2194,7 +2199,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
                       type="number"
                       required
                       min="1"
-                      max="104"
+                      max={DEFAULT_CYCLE_WEEKS}
                       value={shgForm.durationWeeks}
                       onChange={(e) => setShgForm({ ...shgForm, durationWeeks: Number(e.target.value) })}
                       className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
@@ -2368,7 +2373,7 @@ export const MasterPage: React.FC<MasterPageProps> = ({ onRefresh, onGroupDelete
               </p>
               <ul className="text-xs text-slate-700 space-y-2 list-disc pl-4">
                 <li>Stores complete 7-level address (State ➔ District ➔ Block ➔ Panchayat ➔ Village ➔ Tola ➔ Ward/Address).</li>
-                <li>Initializes <strong>Cycle {shgForm.cycleNo || 1}</strong> ({shgForm.durationWeeks || 52} weeks) with Cash in Box, Loans, and Outstanding starting at ₹0.</li>
+                <li>Initializes <strong>Cycle {shgForm.cycleNo || 1}</strong> ({shgForm.durationWeeks || DEFAULT_CYCLE_WEEKS} weeks) with Cash in Box, Loans, and Outstanding starting at ₹0.</li>
                 <li>Applies Settings defaults for loan/repayment approvals (loans &amp; repayments require admin sign-off; savings auto-approve) and seeds repayment/loan shapes.</li>
                 <li>Optionally provisions an <code className="px-1 rounded bg-slate-100 font-mono text-[11px]">shg</code> PWA account ready for login.</li>
               </ul>

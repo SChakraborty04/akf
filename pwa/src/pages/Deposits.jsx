@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { PiggyBank, Plus, Calendar, ChevronDown, ChevronUp, Users, Coins, User } from 'lucide-react';
+import { PiggyBank, Plus, Calendar, ChevronDown, ChevronUp, Users, Coins, User, Lock } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useData } from '../context/DataContext';
 import { filterByDateRange } from '../utils/calculations';
@@ -178,7 +178,12 @@ export default function Deposits() {
         </span>
       </div>
 
-      {cycleEndState.depositsPaused && (
+      {cycleEndState.entryDisabled ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-rose-950 shadow-xs">
+          <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <span className="text-xs font-semibold leading-snug">{t('cycleEndedEntryDisabledBanner')}</span>
+        </div>
+      ) : cycleEndState.depositsPaused && (
         <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex items-center justify-between gap-2 text-amber-950 shadow-xs">
           <span className="text-xs font-semibold leading-snug">{t('cycleEndPausedBanner')}</span>
           <LoadingButton
@@ -359,10 +364,20 @@ export default function Deposits() {
         )}
       </div>
 
-      {/* Floating Add Deposit (or Payout when paused at Cycle End) Button */}
+      {/* Floating Add Deposit Button (disabled after Week 50; Payout inside Week 50 once submitted) */}
       {!modalOpen && (
         <div className="fixed bottom-20 left-0 right-0 max-w-md mx-auto px-4 pointer-events-none z-20 flex justify-end">
-          {cycleEndState.depositsPaused ? (
+          {cycleEndState.entryDisabled ? (
+            <LoadingButton
+              type="button"
+              minLoaderMs={120}
+              onClick={() => toast.error(t('errCycleEndedEntryDisabled'))}
+              className="pointer-events-auto bg-slate-300 text-slate-600 px-4 py-3 rounded-full shadow-lg flex items-center space-x-2 border border-slate-300 cursor-not-allowed opacity-90"
+            >
+              <Lock className="w-4 h-4" />
+              <span className="text-xs font-bold pr-1">{t('pwaEntryDisabledBadge')}</span>
+            </LoadingButton>
+          ) : cycleEndState.depositsPaused ? (
             <LoadingButton
               type="button"
               minLoaderMs={140}

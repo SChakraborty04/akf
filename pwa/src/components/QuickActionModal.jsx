@@ -51,7 +51,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     () => getCycleEndState(groupProfile, deposits),
     [groupProfile, deposits],
   );
-  const { depositsPaused } = cycleEndState;
+  const { depositsPaused, entryDisabled, endWeekEnd } = cycleEndState;
 
   const stampValue = groupProfile?.stampValue || 50;
   const maxStampsPerMember = Number(groupProfile?.maxStampsPerMember || 5);
@@ -64,7 +64,11 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
 
   const [mode, setMode] = useState(defaultMode);
   const [date, setDate] = useState(() =>
-    getLatestAllowedMeetingDate(meetingDay, getLocalTodayYMD(), { mode: defaultMode, depositedWeeks }),
+    getLatestAllowedMeetingDate(meetingDay, getLocalTodayYMD(), {
+      mode: defaultMode,
+      depositedWeeks,
+      maxAllowedDate: endWeekEnd,
+    }),
   );
   const [note, setNote] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -93,6 +97,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
       getLatestAllowedMeetingDate(meetingDay, getLocalTodayYMD(), {
         mode: defaultMode,
         depositedWeeks,
+        maxAllowedDate: endWeekEnd,
       }),
     );
     setNote('');
@@ -116,7 +121,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     } else {
       setSelectedMemberId('');
     }
-  }, [defaultMode, isOpen, members, meetingDay, depositedWeeks]);
+  }, [defaultMode, isOpen, members, meetingDay, depositedWeeks, endWeekEnd]);
 
   // Keep optional audit loanId aligned if the member happens to have an active loan row
   useEffect(() => {
@@ -157,6 +162,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     : Number(fallbackLoanDetails?.remainingPrincipal ?? 0);
   const isSelectedWeekDeposited = Boolean(date && depositedWeeks.has(getMondayOfWeekYMD(date)));
   const depositBlocked = mode === 'deposit' && (depositsPaused || isSelectedWeekDeposited);
+  const actionBlocked = entryDisabled || depositBlocked;
 
   // Deposit calculations
   const totalDepositStamps = Object.values(memberStamps).reduce(
@@ -335,7 +341,12 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
     try {
       await new Promise((resolve) => setTimeout(resolve, 140));
 
-      // 1. Validate Date (Flexible Weekly Meeting + 1 Deposit/Week + Cycle-End Pause)
+      // 1. Validate 50-week entry limit, weekly meeting flexibility, 1 deposit/week & cycle-end pause
+      if (entryDisabled) {
+        toast.error(t('errCycleEndedEntryDisabled'));
+        return;
+      }
+
       if (mode === 'deposit' && depositsPaused) {
         toast.error(t('errDepositsPausedCycleEnd'));
         return;
@@ -345,9 +356,13 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
         mode,
         depositedWeeks,
         depositsPaused,
+        entryDisabled,
+        maxAllowedDate: endWeekEnd,
       });
       if (!dateCheck.allowed) {
-        if (dateCheck.reason === 'future') {
+        if (dateCheck.reason === 'cycleEnded') {
+          toast.error(t('errCycleEndedEntryDisabled'));
+        } else if (dateCheck.reason === 'future') {
           toast.error(t('errFutureDate'));
         } else if (dateCheck.reason === 'depositsPaused') {
           toast.error(t('errDepositsPausedCycleEnd'));
@@ -588,18 +603,24 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
               </div>
             ) : (
               <>
+                {entryDisabled && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-2xl p-3 text-xs font-semibold flex items-start space-x-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{t('cycleEndedEntryDisabledBanner')}</span>
+                  </div>
+                )}
                 {/* ======================================================== */}
                 {/* 1. DEPOSIT MODE: Member-Level Stamp Table                */}
                 {/* ======================================================== */}
                 {mode === 'deposit' && (
                   <div className="space-y-3">
-                    {depositsPaused && (
+                    {!entryDisabled && depositsPaused && (
                       <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-3 text-xs font-semibold flex items-start space-x-2">
                         <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                         <span>{t('cycleEndPausedBanner')}</span>
                       </div>
                     )}
-                    {!depositsPaused && isSelectedWeekDeposited && (
+                    {!entryDisabled && !depositsPaused && isSelectedWeekDeposited && (
                       <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-3 text-xs font-semibold flex items-start space-x-2">
                         <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                         <span>{t('errWeekAlreadyDeposited')}</span>
@@ -620,6 +641,8 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                             mode="deposit"
                             depositedWeeks={depositedWeeks}
                             depositsPaused={depositsPaused}
+                            entryDisabled={entryDisabled}
+                            maxAllowedDate={endWeekEnd}
                             compact
                           />
                         </div>
@@ -951,6 +974,8 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                             onChange={setDate}
                             meetingDay={meetingDay}
                             mode="loan"
+                            entryDisabled={entryDisabled}
+                            maxAllowedDate={endWeekEnd}
                           />
                         </div>
                       </div>
@@ -1361,6 +1386,8 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
                             onChange={setDate}
                             meetingDay={meetingDay}
                             mode="repayment"
+                            entryDisabled={entryDisabled}
+                            maxAllowedDate={endWeekEnd}
                           />
                         </div>
                       </div>
@@ -1386,7 +1413,7 @@ export default function QuickActionModal({ isOpen, onClose, defaultMode = 'depos
               <LoadingButton
                 type="submit"
                 loading={isSubmitting}
-                disabled={depositBlocked}
+                disabled={actionBlocked}
                 loadingText={t('processing')}
                 className="flex-1 py-2.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors shadow-md flex items-center justify-center space-x-1.5 cursor-pointer"
               >

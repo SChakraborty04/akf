@@ -640,8 +640,8 @@ async function main() {
             groupId,
             cycleNo: b.cycleNo,
             startDate: b.startDate,
-            endDate: addDays(b.startDate, 52 * 7),
-            durationWeeks: 52,
+            endDate: addDays(b.startDate, 50 * 7 - 1),
+            durationWeeks: 50,
             isCurrent: b.isCurrentCycle,
           })
           .returning({ id: schema.cycles.id });

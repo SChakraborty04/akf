@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { cycles, groups, loanShapes, memberCycle, members } from '../db/schema';
-import { getWeekRangeYMD } from '../lib/dates';
+import { getEffectiveCycleEndWeek } from '../lib/dates';
 import { notFound } from '../lib/errors';
 import { repaymentStampValue } from '../lib/interest';
 import { listDeposits } from './deposits.service';
@@ -139,7 +139,9 @@ export async function getSnapshot(db: Db, groupId: string, today: string) {
         currentCycle,
         today,
         (() => {
-          const endWeek = currentCycle?.endDate ? getWeekRangeYMD(currentCycle.endDate) : null;
+          const endWeek = currentCycle
+            ? getEffectiveCycleEndWeek(currentCycle.startDate, currentCycle.endDate, currentCycle.durationWeeks)
+            : null;
           return Boolean(
             endWeek &&
               depositData.items.some(

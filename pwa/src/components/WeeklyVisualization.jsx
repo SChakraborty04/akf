@@ -47,9 +47,7 @@ export default function WeeklyVisualization({
   const activeWeek = weeks.find((w) => w.weekKey === selectedWeekKey);
 
   const getWeekTitle = (week) =>
-    week.isPreCycle || week.weekNumber == null
-      ? t('preCycleLabel')
-      : `${t('weekLabel')} ${week.weekNumber}`;
+    `${t('weekLabel')} ${Math.max(1, Number(week.weekNumber ?? 1))}`;
 
   const handleBarClick = (week) => {
     const rangeLabel = formatWeekDateRange(week.weekStartYMD, week.weekEndYMD, language);

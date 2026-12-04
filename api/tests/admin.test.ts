@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { cycles, loans, memberCycle } from '../src/db/schema';
-import { todayInTimezone } from '../src/lib/dates';
+import { addDays, getMondayOfWeekYMD, todayInTimezone } from '../src/lib/dates';
 import { createTestApp, PASSWORD } from './helpers';
 
 describe('Admin MIS API Routes', () => {
@@ -1717,6 +1717,237 @@ describe('Admin MIS API Routes', () => {
     expect(w1M1.approvalStatus).toBe('approved');
     expect(w1M1.rejectedLoanAmount).toBe(1000);
     expect(w1M1.rejectedRepaymentAmount).toBe(1000);
+  });
+
+  test('50-week cycle default: keeps Week 50 open (Mon-Sun) and disables all PWA entries in Week 51+', async () => {
+    const { db, request } = await createTestApp();
+    const loginRes = await request('/admin/auth/login', {
+      method: 'POST',
+      json: { username: 'admin', password: PASSWORD },
+    });
+    const adminToken = loginRes.json.data.accessToken;
+
+    // 1. Default SHG creation omits durationWeeks/endDate -> defaults to 50 weeks, Sunday-aligned
+    const defaultCreate = await request('/admin/master/shg', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        name: 'Default 50W SHG',
+        state: 'Bihar',
+        district: 'Vaishali',
+        block: 'Rajapakar',
+        panchayat: 'Berai',
+        village: 'Damodarpur',
+        meetingDay: 'Wednesday',
+        startDate: '2026-04-08',
+      },
+    });
+    expect(defaultCreate.status).toBe(201);
+    expect(defaultCreate.json.data.cycle.durationWeeks).toBe(50);
+    expect(defaultCreate.json.data.cycle.endDate).toBe('2027-03-21');
+
+    // 2. Monday-meeting SHG currently in Week 50 (Mon..Sun of current week)
+    const todayIST = todayInTimezone('Asia/Kolkata');
+    const thisMonday = getMondayOfWeekYMD(todayIST);
+    const week50StartDate = addDays(thisMonday, -49 * 7);
+    const week50EndDate = addDays(thisMonday, 6);
+
+    const w50Shg = await request('/admin/master/shg', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        name: 'Week 50 Active SHG',
+        state: 'Bihar',
+        district: 'Vaishali',
+        block: 'Rajapakar',
+        panchayat: 'Berai',
+        village: 'Damodarpur',
+        meetingDay: 'Monday',
+        startDate: week50StartDate,
+        operator: {
+          username: 'w50_shg_op',
+          password: 'password123',
+          fullName: 'W50 Operator',
+          role: 'shg',
+        },
+      },
+    });
+    expect(w50Shg.status).toBe(201);
+    expect(w50Shg.json.data.cycle.durationWeeks).toBe(50);
+    expect(w50Shg.json.data.cycle.endDate).toBe(week50EndDate);
+
+    const w50GroupId = w50Shg.json.data.group.id;
+    const w50MemberRes = await request(`/admin/master/shg/${w50GroupId}/members`, {
+      method: 'POST',
+      token: adminToken,
+      json: { hhNo: 'HH-W50-1', name: 'Asha Devi' },
+    });
+    const w50MemberId = w50MemberRes.json.data.id;
+
+    const w50Login = await request('/v1/auth/login', {
+      method: 'POST',
+      json: { username: 'w50_shg_op', password: 'password123' },
+    });
+    const w50Token = w50Login.json.data.accessToken;
+
+    const w50Profile = await request('/v1/group', { token: w50Token });
+    expect(w50Profile.status).toBe(200);
+    expect(w50Profile.json.data.cycle.isCycleEndWeek).toBe(true);
+    expect(w50Profile.json.data.cycle.isPastCycleEnd).toBe(false);
+    expect(w50Profile.json.data.cycle.pwaEntryDisabled).toBe(false);
+
+    // Current Week 50 allows Loan, Repayment, and Deposit on todayIST (even if today != Monday)
+    const w50Loan = await request('/v1/loans', {
+      method: 'POST',
+      token: w50Token,
+      json: {
+        memberId: w50MemberId,
+        date: todayIST,
+        stamps: [{ shape: 'circle' }], // 1000
+      },
+    });
+    expect(w50Loan.status).toBe(201);
+
+    const w50Rep = await request('/v1/repayments', {
+      method: 'POST',
+      token: w50Token,
+      json: {
+        loanId: w50Loan.json.data.id,
+        date: todayIST,
+        stamps: [],
+        principalAmounts: [200],
+      },
+    });
+    expect(w50Rep.status).toBe(201);
+
+    const w50Dep = await request('/v1/deposits', {
+      method: 'POST',
+      token: w50Token,
+      json: {
+        date: todayIST,
+        items: [{ memberId: w50MemberId, stamps: 2 }],
+      },
+    });
+    expect(w50Dep.status).toBe(201);
+
+    const w50ProfileAfter = await request('/v1/group', { token: w50Token });
+    expect(w50ProfileAfter.json.data.cycle.depositsPaused).toBe(true);
+    expect(w50ProfileAfter.json.data.cycle.pwaEntryDisabled).toBe(false);
+
+    // 3. SHG in Week 51+ (even if DB cycle row says durationWeeks = 52!) locks ALL PWA entries
+    const week51StartDate = addDays(thisMonday, -50 * 7);
+    const week52LegacyEndDate = addDays(thisMonday, 13);
+
+    const w51Shg = await request('/admin/master/shg', {
+      method: 'POST',
+      token: adminToken,
+      json: {
+        name: 'Week 51 Locked SHG',
+        state: 'Bihar',
+        district: 'Vaishali',
+        block: 'Rajapakar',
+        panchayat: 'Berai',
+        village: 'Damodarpur',
+        meetingDay: 'Monday',
+        startDate: week51StartDate,
+        endDate: week52LegacyEndDate,
+        durationWeeks: 52,
+        operator: {
+          username: 'w51_shg_op',
+          password: 'password123',
+          fullName: 'W51 Operator',
+          role: 'shg',
+        },
+      },
+    });
+    expect(w51Shg.status).toBe(201);
+    const w51GroupId = w51Shg.json.data.group.id;
+
+    const w51MemberRes = await request(`/admin/master/shg/${w51GroupId}/members`, {
+      method: 'POST',
+      token: adminToken,
+      json: { hhNo: 'HH-W51-1', name: 'Sita Devi' },
+    });
+    const w51MemberId = w51MemberRes.json.data.id;
+
+    // Seed an active loan directly so repayment can also be attempted after Week 50
+    const [w51Cycle] = await db
+      .select()
+      .from(cycles)
+      .where(and(eq(cycles.groupId, w51GroupId), eq(cycles.isCurrent, true)));
+    await db
+      .update(cycles)
+      .set({ totalLoan: 1000, totalOutstanding: 1000, totalNumberOfLoans: 1 })
+      .where(eq(cycles.id, w51Cycle.id));
+    await db
+      .update(memberCycle)
+      .set({ totalLoan: 1000, totalOutstanding: 1000, totalNumberOfLoans: 1 })
+      .where(and(eq(memberCycle.cycleId, w51Cycle.id), eq(memberCycle.memberId, w51MemberId)));
+    const [seededLoan] = await db
+      .insert(loans)
+      .values({
+        groupId: w51GroupId,
+        memberId: w51MemberId,
+        cycleId: w51Cycle.id,
+        loanNo: 1,
+        principalAmount: 1000,
+        date: addDays(thisMonday, -14),
+        monthlyInterestRate: '0.0200',
+        status: 'active',
+        approvalStatus: 'approved',
+      })
+      .returning();
+
+    const w51Login = await request('/v1/auth/login', {
+      method: 'POST',
+      json: { username: 'w51_shg_op', password: 'password123' },
+    });
+    const w51Token = w51Login.json.data.accessToken;
+
+    const w51Group = await request('/v1/group', { token: w51Token });
+    expect(w51Group.status).toBe(200);
+    expect(w51Group.json.data.cycle.effectiveMaxWeeks).toBe(50);
+    expect(w51Group.json.data.cycle.isPastCycleEnd).toBe(true);
+    expect(w51Group.json.data.cycle.pwaEntryDisabled).toBe(true);
+    expect(w51Group.json.data.cycle.depositsPaused).toBe(true);
+
+    const w51Snapshot = await request('/v1/snapshot', { token: w51Token });
+    expect(w51Snapshot.status).toBe(200);
+    expect(w51Snapshot.json.data.groupProfile.cycle.pwaEntryDisabled).toBe(true);
+
+    const pastDateInW50 = addDays(thisMonday, -3);
+    // All 3 PWA entry endpoints must fail with 422 CYCLE_LIMIT_REACHED once cycle has passed Week 50
+    const depBlocked = await request('/v1/deposits', {
+      method: 'POST',
+      token: w51Token,
+      json: { date: todayIST, items: [{ memberId: w51MemberId, stamps: 1 }] },
+    });
+    expect(depBlocked.status).toBe(422);
+    expect(depBlocked.json.error.code).toBe('CYCLE_LIMIT_REACHED');
+
+    const depBackdatedBlocked = await request('/v1/deposits', {
+      method: 'POST',
+      token: w51Token,
+      json: { date: pastDateInW50, items: [{ memberId: w51MemberId, stamps: 1 }] },
+    });
+    expect(depBackdatedBlocked.status).toBe(422);
+    expect(depBackdatedBlocked.json.error.code).toBe('CYCLE_LIMIT_REACHED');
+
+    const loanBlocked = await request('/v1/loans', {
+      method: 'POST',
+      token: w51Token,
+      json: { memberId: w51MemberId, date: todayIST, stamps: [{ shape: 'pentagon' }] },
+    });
+    expect(loanBlocked.status).toBe(422);
+    expect(loanBlocked.json.error.code).toBe('CYCLE_LIMIT_REACHED');
+
+    const repBlocked = await request('/v1/repayments', {
+      method: 'POST',
+      token: w51Token,
+      json: { loanId: seededLoan.id, date: todayIST, stamps: [], principalAmounts: [200] },
+    });
+    expect(repBlocked.status).toBe(422);
+    expect(repBlocked.json.error.code).toBe('CYCLE_LIMIT_REACHED');
   });
 });
 

@@ -294,7 +294,7 @@ describe('User API Business Routes', () => {
     await expect(
       db.transaction(async (tx) => {
         const { createRepayment } = await import('../src/services/repayments.service');
-        await createRepayment(tx as any, { groupId: base.groupId, userId: base.userId, today: '2026-12-31' }, {
+        await createRepayment(tx as any, { groupId: base.groupId, userId: base.userId, today: '2026-02-10' }, {
           memberId: m2.id,
           date: '2026-02-06',
           stamps: [{ shape: 'circle' }], // 20

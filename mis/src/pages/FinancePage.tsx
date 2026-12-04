@@ -170,7 +170,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
   };
 
   const formatWeekLabel = (item: { weekNo: string; isPreCycle?: boolean }) =>
-    item.isPreCycle || item.weekNo === 'Pre' ? 'Pre-Cycle' : `Week ${item.weekNo}`;
+    `Week ${item.weekNo === 'Pre' ? '001' : item.weekNo}`;
 
   // Cascading Location Logic for Filters
   const availableDistricts = useMemo(() => {
@@ -1256,7 +1256,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                             >
                               <td className="py-3.5 px-4 font-mono font-bold text-emerald-800 whitespace-nowrap">
                                 <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200">
-                                  {week.isPreCycle || week.weekNo === 'Pre' ? 'Pre-Cycle' : `Wk ${week.weekNo}`}
+                                  {`Wk ${week.weekNo === 'Pre' ? '001' : week.weekNo}`}
                                 </span>
                               </td>
                               <td className="py-3.5 px-4 font-mono text-slate-700 whitespace-nowrap">
@@ -1274,7 +1274,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                   </span>
                                 )}
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700">
+                              <td className="py-3.5 px-4 text-right font-mono font-bold text-blue-700">
                                 {formatRupees(week.totalDeposit)}
                               </td>
                               <td className="py-3.5 px-4 text-center font-mono font-semibold text-slate-700">
@@ -1283,7 +1283,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               <td className="py-3.5 px-4 text-right font-mono font-semibold text-rose-700">
                                 {formatRupees(week.loanDisbursed)}
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
+                              <td className="py-3.5 px-4 text-right font-mono font-semibold text-emerald-700">
                                 {formatRupees(week.repayment)}
                               </td>
                               <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-700">
@@ -1487,7 +1487,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               }`}
                             >
                               <td className="py-3.5 px-4 font-mono font-bold text-slate-500 whitespace-nowrap">
-                                {m.isPreCycle || m.weekNo === 'Pre' ? 'Pre-Cycle' : `Wk ${m.weekNo}`}
+                                {`Wk ${m.weekNo === 'Pre' ? '001' : m.weekNo}`}
                               </td>
                               <td className="py-3.5 px-4 font-mono text-slate-600 whitespace-nowrap">
                                 <span>{m.displayDate}</span>
@@ -1510,7 +1510,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                   <span className="text-[10px] text-slate-400 font-mono font-semibold">{m.hhNo}</span>
                                 </button>
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700">
+                              <td className="py-3.5 px-4 text-right font-mono font-bold text-blue-700">
                                 {formatRupees(m.totalDeposit)}
                               </td>
                               <td className="py-3.5 px-4 text-center font-mono font-semibold text-slate-700">
@@ -1524,7 +1524,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                   </span>
                                 )}
                               </td>
-                              <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
+                              <td className="py-3.5 px-4 text-right font-mono font-semibold text-emerald-700">
                                 <div>{formatRupees(m.repayment)}</div>
                                 {(m.rejectedRepaymentAmount ?? 0) > 0 && (
                                   <span className="block text-[10px] font-bold text-rose-500">
@@ -1698,7 +1698,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                         {weeklyFinanceData.memberHistories[selectedMember.memberId].map((h, i) => (
                           <tr key={h.weekNo + h.date + i} className="hover:bg-slate-50/80 transition-colors">
                             <td className="py-3.5 px-4 font-mono font-bold text-emerald-800 whitespace-nowrap">
-                              {h.isPreCycle || h.weekNo === 'Pre' ? 'Pre-Cycle' : `Wk ${h.weekNo}`}
+                              {`Wk ${h.weekNo === 'Pre' ? '001' : h.weekNo}`}
                             </td>
                             <td className="py-3.5 px-4 font-mono text-slate-700 whitespace-nowrap">
                               <span>{h.displayDate}</span>
@@ -1708,7 +1708,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 </span>
                               )}
                             </td>
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700">
+                            <td className="py-3.5 px-4 text-right font-mono font-bold text-blue-700">
                               {formatRupees(h.totalDeposit)}
                             </td>
                             <td className="py-3.5 px-4 text-center font-mono font-semibold text-slate-700">
@@ -1722,7 +1722,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                                 </span>
                               )}
                             </td>
-                            <td className="py-3.5 px-4 text-right font-mono font-semibold text-blue-700">
+                            <td className="py-3.5 px-4 text-right font-mono font-semibold text-emerald-700">
                               <div>{formatRupees(h.repayment)}</div>
                               {(h.rejectedRepaymentAmount ?? 0) > 0 && (
                                 <span className="block text-[10px] font-bold text-rose-500">
@@ -1913,9 +1913,9 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
                               e.type === 'deposit'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : e.type === 'repayment'
                                 ? 'bg-blue-100 text-blue-800'
+                                : e.type === 'repayment'
+                                ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-rose-100 text-rose-800'
                             }`}
                           >
@@ -2224,7 +2224,7 @@ export const FinancePage: React.FC<FinancePageProps> = ({ locationHierarchy, onR
                               </div>
                             </div>
                           </div>
-                          <span className="font-mono font-bold text-blue-700">{formatRupees(rep.amountPaid)}</span>
+                          <span className="font-mono font-bold text-emerald-700">{formatRupees(rep.amountPaid)}</span>
                         </label>
                       );
                     })}

@@ -1,10 +1,10 @@
 import { and, count, desc, eq, exists, gte, inArray, lte, ne, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { depositItems, deposits, members } from '../db/schema';
-import { assertDateAllowed, getWeekRangeYMD } from '../lib/dates';
+import { assertDateAllowed, getEffectiveCycleEndWeek, getWeekRangeYMD } from '../lib/dates';
 import { notFound, unprocessable } from '../lib/errors';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
-import { getCurrentCycle, getGroupRow } from './group.service';
+import { assertCycleOpenForPwaEntry, getCurrentCycle, getGroupRow } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
 import { applyCycleDelta } from './cycle-totals.service';
 
@@ -174,9 +174,10 @@ export async function createDeposit(tx: Db, ctx: WriteCtx, input: CreateDepositI
   const totalStamps = contributing.reduce((s, i) => s + i.stamps, 0);
   const cycle = await getCurrentCycle(tx, ctx.groupId);
 
-  // Enforce end-of-cycle deposit pause once the cycle-end week deposit is submitted.
+  // Enforce end-of-cycle lock after Week 50 AND pause once the cycle-end week deposit is submitted.
+  assertCycleOpenForPwaEntry(cycle, ctx.today, date);
   if (cycle?.endDate) {
-    const endWeek = getWeekRangeYMD(cycle.endDate);
+    const endWeek = getEffectiveCycleEndWeek(cycle.startDate, cycle.endDate, cycle.durationWeeks);
     if (ctx.today >= endWeek.weekStartYMD || date >= endWeek.weekStartYMD) {
       const [endWeekDep] = await tx
         .select({ id: deposits.id, date: deposits.date })

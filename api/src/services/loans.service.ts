@@ -6,7 +6,7 @@ import { notFound, unprocessable } from '../lib/errors';
 import { calculateLoanDetails, monthlyBreakdown } from '../lib/interest';
 import { offsetOf, pageMeta, type PageQuery } from '../lib/pagination';
 import type { WriteCtx } from './deposits.service';
-import { getCurrentCycle } from './group.service';
+import { assertCycleOpenForPwaEntry, getCurrentCycle } from './group.service';
 import { insertLedgerEntries } from './ledger.service';
 import { applyCycleDelta } from './cycle-totals.service';
 import { paidTotalsByLoan, totalsOf } from './loan-queries';
@@ -206,6 +206,7 @@ export async function createLoan(tx: Db, ctx: WriteCtx, input: CreateLoanInput) 
   if (!cycle) {
     throw unprocessable('No active cycle found for this group', 'NO_ACTIVE_CYCLE');
   }
+  assertCycleOpenForPwaEntry(cycle, ctx.today, date);
 
   // Atomic per-group loan number (also serialises concurrent disbursements in a group).
   const [group] = await tx

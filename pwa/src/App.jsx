@@ -11,6 +11,7 @@ import Dashboard from './pages/Dashboard';
 import Deposits from './pages/Deposits';
 import Loans from './pages/Loans';
 import Repayments from './pages/Repayments';
+import Ledger from './pages/Ledger';
 import Profile from './pages/Profile';
 
 function ProtectedRoute({ children }) {
@@ -43,6 +44,7 @@ export default function App() {
                   <Route path="deposits" element={<Deposits />} />
                   <Route path="loans" element={<Loans />} />
                   <Route path="repayments" element={<Repayments />} />
+                  <Route path="ledger" element={<Ledger />} />
                   <Route path="members" element={<Profile />} />
                   <Route path="profile" element={<Navigate to="/members" replace />} />
                 </Route>

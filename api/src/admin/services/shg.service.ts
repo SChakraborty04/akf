@@ -18,7 +18,7 @@ import {
   users,
 } from '../../db/schema';
 import { notFound, unprocessable } from '../../lib/errors';
-import { addDays, currentCycleWeek, getWeekdayNameYMD, todayInTimezone } from '../../lib/dates';
+import { DEFAULT_CYCLE_WEEKS, addDays, currentCycleWeek, getMondayOfWeekYMD, getWeekdayNameYMD, todayInTimezone } from '../../lib/dates';
 import { hashPassword } from '../../lib/password';
 import { DEFAULT_SHAPES } from '../../db/seed';
 import { ensureMemberCycleRows } from '../../services/cycle-totals.service';
@@ -311,7 +311,7 @@ export async function getAdminGroupDetail(db: Db, groupId: string) {
 /**
  * Creates a brand new SHG atomically:
  * 1. Inserts group row with location hierarchy & validation rules
- * 2. Creates Cycle 1 (52 weeks)
+ * 2. Creates Cycle 1 (50 weeks by default)
  * 3. Seeds loan shapes
  * 4. Creates operator login account with hashed password
  */
@@ -356,13 +356,13 @@ export async function createAdminGroup(tx: Db, input: CreateShgInput) {
   const durationWeeks =
     input.durationWeeks !== undefined && Number(input.durationWeeks) > 0
       ? Math.round(Number(input.durationWeeks))
-      : 52;
+      : DEFAULT_CYCLE_WEEKS;
   const cycleNo =
     input.cycleNo !== undefined && Number(input.cycleNo) > 0 ? Math.round(Number(input.cycleNo)) : 1;
   const cycleEndDate =
     input.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate)
       ? input.endDate
-      : addDays(cycleStartDate, durationWeeks * 7 - 1);
+      : addDays(getMondayOfWeekYMD(cycleStartDate), durationWeeks * 7 - 1);
   if (cycleEndDate < cycleStartDate) {
     throw unprocessable('Cycle endDate must be on or after startDate', 'INVALID_DATE');
   }

@@ -175,13 +175,13 @@ async function main() {
           address: r.address,
           cycleNo: r.cycleNo,
           startDate: r.startDate,
-          durationWeeks: 52,
+          durationWeeks: 50,
           meetingDay,
         }),
       );
 
       shgsCreated++;
-      const wk = currentCycleWeek(r.startDate, 52, today);
+      const wk = currentCycleWeek(r.startDate, 50, today);
       console.log(
         `✓ ${created.group.name} | ${r.panchayat} / ${r.village} / ${r.tola} | ${r.address} | Cycle ${r.cycleNo} | Start ${r.startDate} (${meetingDay}) -> Wk ${wk}`,
       );
